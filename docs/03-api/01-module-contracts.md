@@ -6,15 +6,25 @@
 
 ## 1. 核心服务接口
 
-### 1.1 `ICameraService`（相机双流控制）
-- `start(previewSurfaceId: string, onFrame: (pixelMap: image.PixelMap, timestamp: number) => void): Promise<void>`
-  - 初始化后置摄像头双路输出（`PreviewOutput` + `ImageReceiver`），注册帧到达回调。
-- `setZoomRatio(ratio: number): Promise<void>`
-  - 在设备支持的变焦范围内切换 `1.0x / 2.0x`。
-- `setSamplingInterval(intervalMs: number): void`
-  - 由 `CompanionTracker` / `ThermalGuard` 动态调整抽帧最小间隔。
-- `stop(): Promise<void>`
-  - 停止采集会话并释放 `CameraInput`、`CaptureSession` 与 `ImageReceiver`。
+### 1.1 `IVideoFrameSource`（统一视频帧源）及其特化接口
+
+为同时支持实时后置相机、本地录像调试/离线扫描及后续外置 USB/UVC 相机，上游帧采集抽象为统一接口：
+
+- **`IVideoFrameSource`**
+  - `readonly sourceType: 'LIVE_CAMERA' | 'VIDEO_FILE' | 'USB_UVC'`
+  - `start(onFrame: (pixelMap: image.PixelMap, timestamp: number) => void): Promise<void>`：启动帧源并按采样间隔回调 `PixelMap` 与时间戳（实时流为系统时钟，录像流为视频时间轴毫秒数）。
+  - `setSamplingInterval(intervalMs: number): void`：由 `CompanionTracker` / `ThermalGuard` 动态调整抽帧最小间隔。
+  - `stop(): Promise<void>`：停止帧输出并释放底层资源。
+
+- **`ICameraService extends IVideoFrameSource`**（实时相机双流控制）
+  - `bindPreviewSurface(previewSurfaceId: string): Promise<void>`：绑定 `XComponent` 预览表面，实现 `PreviewOutput` + `ImageReceiver` 双流输出。
+  - `setZoomRatio(ratio: number): Promise<void>`：在设备支持的变焦范围内切换 `1.0x / 2.0x`。
+  - （预留）`selectCameraDevice(connectionType?: 'BUILT_IN' | 'USB_PLUGIN'): Promise<void>`：支持后续切换外置 `CAMERA_CONNECTION_USB_PLUGIN`（如运动相机 Webcam 模式）。
+
+- **`IVideoFileFrameSource extends IVideoFrameSource`**（本地录像帧源，M1）
+  - `open(uri: string, mode: 'REALTIME_DEBUG' | 'FAST_SCAN', startEpochMs?: number): Promise<{ durationMs: number; width: number; height: number }>`：打开本地 MP4 文件并配置回放模式（1x 调试预览或极速离线扫描）。
+  - `seekTo(timeMs: number): Promise<void>` / `pause(): void` / `resume(): void`：支持调试模式下进度跳转与暂停步进。
+  - `onProgress(cb: (currentTimeMs: number, durationMs: number) => void): void`：汇报抽帧/扫描进度；回调 `onFrame` 的 `timestamp` 固定取 `startEpochMs + currentTimeMs`。
 
 ### 1.2 `IVehicleDetector`（目标检测推理）
 - `init(modelRawfilePath: string): Promise<void>`
@@ -63,6 +73,7 @@
 | :--- | :--- | :--- | :--- |
 | `1001` | `ERR_CAMERA_PERMISSION_DENIED` | 相机权限未授予 | 引导用户至系统设置开启权限 |
 | `1002` | `ERR_CAMERA_SESSION_FAILED` | 相机会话创建或流配置失败 | 记录日志并尝试重建会话或提示重进 |
+| `1003` | `ERR_VIDEO_FILE_UNSUPPORTED` | 本地录像打开失败或帧提取异常 | 提示检查 MP4 编码格式/权限并重新选择文件 |
 | `2001` | `ERR_MODEL_LOAD_FAILED` | `.ms` 模型加载或 NNRt 初始化失败 | 回退 `cpu` 上下文；若仍失败则降级提示 |
 | `2002` | `ERR_OCR_UNAVAILABLE` | `CoreVisionKit` OCR 调用异常 | 跳过当前帧 OCR，不阻塞相机预览 |
 | `3001` | `ERR_RDB_INIT_FAILED` | `relationalStore` 初始化或迁移失败 | 抛出致命错误并阻断写操作防止损坏数据 |

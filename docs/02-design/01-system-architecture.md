@@ -10,7 +10,7 @@
 flowchart TB
     UI["UI 表现层 (ArkUI Pages / Components)<br/>Index.ets (预览 + 同行列表) | HistoryDialog | SettingsPage"]
     SVC["业务编排层 (ArkTS Services)<br/>CompanionTracker | ThermalGuard | LocationService"]
-    AI["端侧视觉层 (AI Pipeline + TaskPool)<br/>CameraService -> VehicleDetector (MindSpore + NNRt) -> OcrEngine (CoreVisionKit) -> PlateParser"]
+    AI["端侧视觉层 (AI Pipeline + TaskPool)<br/>VideoFrameSource (Camera / VideoFile / UVC预留) -> VehicleDetector (MindSpore + NNRt) -> OcrEngine (CoreVisionKit) -> PlateParser"]
     NDK["Native 加速层 (C++ Node-API, M3)<br/>YUV->RGB | Letterbox | YOLO 解码 | NMS"]
     DATA["数据持久化层 (ArkData RDB)<br/>CarPalRepository -> relationalStore (trips / vehicles / encounters)"]
 
@@ -34,6 +34,7 @@ flowchart TB
 | :--- | :--- | :--- |
 | **主线程 (Main Thread)** | ArkUI 状态渲染、`XComponent` 预览承载、弹窗交互、权限申请 | 严禁执行图像转换、模型推理或大批量 RDB 同步查询 |
 | **Camera 回调线程** | 接收 `ImageReceiver` 的 `imageArrival` 通知，执行节流门控 | 若上一帧尚未推理完或距上次推理不足当前采样间隔，立即 `release()` 丢弃新帧 |
+| **录像抽帧任务（TaskPool / 异步）** | `VideoFileFrameSource` 调用 `media.createAVImageGenerator()` 按步长抽帧 | 严格控制单帧提取-推理-释放串行节奏，每帧用毕立即 `release()`，不阻塞主线程 |
 | **TaskPool 工作池** | 执行帧格式转换、MindSpore Lite 推理、OCR 调用、车牌解析 | 同时仅允许 1 个在途视觉任务（单并发背压），避免多帧积压 OOM |
 | **C++ NDK 线程（M3）** | 原生内存上的 YUV→RGB、Letterbox 缩放、Tensor 填充与 NMS | 避免 ArkTS `ArrayBuffer` 频繁拷贝与 GC 停顿 |
 

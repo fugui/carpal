@@ -8,7 +8,7 @@
 
 ```mermaid
 flowchart LR
-    CAM["CameraKit ImageReceiver<br/>720p / 1080p YUV"] --> GATE["节流与背压门控<br/>(车速 + 温控 + 单并发锁)"]
+    CAM["统一视频帧源 IVideoFrameSource<br/>CameraKit / 本地录像 / UVC 预留"] --> GATE["节流与背压门控<br/>(车速 + 温控 + 单并发锁)"]
     GATE --> PRE["图像预处理<br/>转 RGB / Letterbox 640x640"]
     PRE --> YOLO["MindSporeLiteKit + NNRt<br/>轻量车辆/车牌检测 (.ms)"]
     YOLO --> FILTER["类别过滤与框筛选<br/>car/bus/truck/motorcycle + 面积阈值"]
@@ -22,9 +22,20 @@ flowchart LR
 
 ## 2. 关键环节工程规范
 
-### 2.1 相机双流采集（`@kit.CameraKit`）
+### 2.1 统一视频帧源（`IVideoFrameSource`）
+
+#### 2.1.1 相机双流采集（`@kit.CameraKit`）
 - **PreviewOutput**：绑定至界面 `XComponent` 提供的 `surfaceId`，保证 30fps 流畅取景。
 - **ImageReceiver**：分辨率优先选用 `1280×720`（高配设备可切 `1920×1080`），兼顾 10 米外车牌清晰度与内存带宽；支持用户切换 `1x / 2x` 数码变焦以适应不同支架焦距。
+- **外置 USB/UVC 扩展预留**：后续支持检测 `camera.ConnectionType.CAMERA_CONNECTION_USB_PLUGIN`（如运动相机 Webcam 模式），作为 `IVideoFrameSource` 的可切换数据源，实现相机架前挡采光、手机放阴凉处低功耗推理。
+
+#### 2.1.2 本地录像回放与离线扫描（`@kit.MediaKit` + `@kit.CoreFileKit`）
+- **帧提取链路**：通过系统文件选择器获取本地 MP4 后，调用 `media.createAVImageGenerator()` 的 `fetchFrameByTime(timeUs, options, { width: 1280, height: 720 })` 按 `samplingInterval` 递增步长抽取缩放后的 `PixelMap`，直接投喂下游检测与 OCR 流水线。
+- **两种运行模式**：
+  - `REALTIME_DEBUG`（1x 调试预览）：按视频真实时间节奏推进，支持暂停、进度跳转与逐帧步进，并将识别框叠加渲染于界面用于工位调参及模型 A/B 回归；
+  - `FAST_SCAN`（极速离线扫描）：不做定时等待，前帧推理与释放完成后立即提取下一时间点帧，全速跑满端侧 NPU。
+- **视频时间轴时间戳规范**：回调给 `ICompanionTracker` 的时间**必须**采用 `videoStartEpochMs + currentVideoTimeMs`（严禁使用 `Date.now()`），保证在倍速扫描下 `durationSec` 与 `GAP_TOLERANCE`（240 秒宽限窗口）依然准确。
+- **离线定位与内存约束**：无随路 GPS 元数据时传入虚拟 `LocationSnapshot`（`roadName: '录像回放'`，固定虚拟车速 `>= 10 km/h` 以免触发怠速降频）；每帧处理完后必须立即调用 `pixelMap.release()`。
 
 ### 2.2 车辆检测（`@kit.MindSporeLiteKit` + NNRt）
 - 推理上下文显式配置 `target = ['nnrt', 'cpu']`，优先调度 NPU。
