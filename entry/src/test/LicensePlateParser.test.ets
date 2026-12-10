@@ -1,0 +1,42 @@
+import { describe, it, expect } from '@ohos/hypium';
+import { PlateType } from '../main/ets/models/CarPalTypes';
+import {
+  levenshteinDistance,
+  normalizeOcrText,
+  parseLicensePlate
+} from '../main/ets/utils/LicensePlateParser';
+
+export default function licensePlateParserTest(): void {
+  describe('LicensePlateParserTest', () => {
+    it('normalize_removes_separators_and_uppercases', 0, () => {
+      expect(normalizeOcrText(' 粤B·5v985 ')).assertEqual('粤B5V985');
+      expect(normalizeOcrText('京A-12345')).assertEqual('京A12345');
+    });
+
+    it('parse_standard_7char_plate_successfully', 0, () => {
+      const result = parseLicensePlate('粤B·5V985');
+      expect(result !== null).assertTrue();
+      expect(result?.plateNo).assertEqual('粤B5V985');
+      expect(result?.plateType).assertEqual(PlateType.STANDARD_BLUE_YELLOW);
+    });
+
+    it('parse_new_energy_8char_plate_prioritized', 0, () => {
+      const result = parseLicensePlate('沪AD12345');
+      expect(result !== null).assertTrue();
+      expect(result?.plateNo).assertEqual('沪AD12345');
+      expect(result?.plateType).assertEqual(PlateType.NEW_ENERGY);
+    });
+
+    it('reject_invalid_chars_or_short_text', 0, () => {
+      expect(parseLicensePlate('粤O12345')).assertNull();
+      expect(parseLicensePlate('粤B123')).assertNull();
+      expect(parseLicensePlate('一汽奥迪 Q5')).assertNull();
+    });
+
+    it('compute_levenshtein_distance_for_jitter_matching', 0, () => {
+      expect(levenshteinDistance('粤B5V985', '粤B5V985')).assertEqual(0);
+      expect(levenshteinDistance('粤B5V985', '粤B5V98S')).assertEqual(1);
+      expect(levenshteinDistance('粤B5V985', '京A12345')).assertLarger(4);
+    });
+  });
+}

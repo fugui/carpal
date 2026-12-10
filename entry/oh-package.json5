@@ -1,0 +1,9 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "CarPal 车伴主模块",
+  "main": "",
+  "author": "fugui",
+  "license": "",
+  "dependencies": {}
+}

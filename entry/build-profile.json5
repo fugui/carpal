@@ -1,0 +1,36 @@
+{
+  "apiType": "stageMode",
+  "buildOption": {
+  },
+  "buildOptionSet": [
+    {
+      "name": "debug",
+      "arkOptions": {
+        "buildProfileFields": {
+          "IS_DEBUG": true
+        }
+      }
+    },
+    {
+      "name": "release",
+      "arkOptions": {
+        "buildProfileFields": {
+          "IS_DEBUG": false
+        },
+        "obfuscation": {
+          "ruleFiles": [
+            "./obfuscation-rules.txt"
+          ]
+        }
+      }
+    }
+  ],
+  "targets": [
+    {
+      "name": "default"
+    },
+    {
+      "name": "ohosTest"
+    }
+  ]
+}

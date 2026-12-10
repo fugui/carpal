@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "CarPal 车伴主入口模块，提供车载实时车辆检测与同行记录功能"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "CarPal 车伴主界面入口"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "CarPal 车伴"
+    },
+    {
+      "name": "permission_camera_reason",
+      "value": "用于在前台行车期间通过后置摄像头本地识别同行车辆与车牌信息，图像仅在端侧处理"
+    },
+    {
+      "name": "permission_location_reason",
+      "value": "用于记录同行车辆相遇时的道路名称与车速，以便动态调节识别采样频率"
+    }
+  ]
+}

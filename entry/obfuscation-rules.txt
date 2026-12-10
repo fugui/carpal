@@ -1,0 +1,6 @@
+# ArkGuard 混淆规则配置文件
+# 可按需添加 -keep 规则保护反射或 NDK 导出符号
+-enable-property-obfuscation
+-enable-toplevel-obfuscation
+-enable-filename-obfuscation
+-enable-export-obfuscation
