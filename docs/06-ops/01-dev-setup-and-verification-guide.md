@@ -12,25 +12,63 @@
 
 ---
 
-## 2. YOLO 模型转 MindSpore Lite (`.ms`)
+## 2. 模型获取与转 MindSpore Lite (`.ms`)
 
-推荐从轻量级模型 `yolo11n`（或 `yolov8n`）起步，避免直接搬运原 Android 仓的 `yolo11m`（77 MB）。
+推荐从轻量级模型 `yolov8n` / `yolo11n` 起步，避免直接搬运原 Android 仓的 `yolo11m`（77 MB）；转换产物优先采用 **FP16** 精度以兼顾 NPU 速度与小目标检测稳定性。
 
-1. **导出静态输入尺寸 ONNX**（建议 `640×640`，`simplify=True`）：
+### 2.1 M1/M2 通用车辆检测模型（`yolov8n` / `yolo11n`）
+
+1. **导出静态输入尺寸 ONNX**（固定 `640×640`，`simplify=True`，确保不包含内置 NMS 后处理）：
    ```bash
-   yolo export model=yolo11n.pt format=onnx imgsz=640 simplify=True opset=12
+   yolo export model=yolov8n.pt format=onnx imgsz=640 simplify=True opset=12
    ```
-2. **使用 MindSpore Lite `converter_lite` 转换为 `.ms`**：
+   > 若改用 `yolo11n`，真机须核验 NNRt 子图切分命中率；如因 `C2PSA` 注意力模块出现算子不支持而回退 CPU，优先切回纯 CNN 结构的 `yolov8n`。
+2. **使用 MindSpore Lite `converter_lite` 转换为 FP16 `.ms`**：
    ```bash
    converter_lite \
      --fmk=ONNX \
-     --modelFile=yolo11n.onnx \
-     --outputFile=yolo11n \
-     --inputShape="images:1,3,640,640"
+     --modelFile=yolov8n.onnx \
+     --outputFile=yolov8n \
+     --inputShape="images:1,3,640,640" \
+     --fp16=on
    ```
-   > 若需进一步压缩体积与提升 NPU 吞吐，可在 `converter_lite` 中配合 `--configFile` 开启 INT8 量化校准。
-3. **放置模型文件**：
-   将生成的 `yolo11n.ms` 复制到 `entry/src/main/resources/rawfile/models/yolo11n.ms`。
+   > 优先保持 **FP16**（约 5~6 MB），避免激进 INT8 PTQ 量化引起远景小框抖动或漏检；仅在确认精度无损后再考虑校准量化。
+
+### 2.2 M3 车牌专项识别模型（CRNN / LPRNet，~1~2 MB）
+
+中国车牌字符集固定（约 70~80 个字符），无需从零训练，可直接复用成熟开源权重转换：
+- **首选（Apache-2.0，商用友好）**：`HyperLPR3`（`szad670401/HyperLPR`）提供的轻量车牌识别 ONNX 模型及对应 CTC 字符字典，原生支持蓝牌、黄牌、8 位新能源绿牌与双层牌。
+- **备选（CRNN 双头）**：`we0091234/Chinese_license_plate_detection_recognition` 中的轻量 CRNN 权重（约 1.5~3 MB）。
+- **纯 CNN 最稳 NPU 方案**：`LPRNet`（输入 `1×3×24×94`，FP16 约 1 MB），不含 LSTM/GRU 算子，NNRt 兼容性最佳（若配合 4 角点仿射矫正效果更佳）。
+
+固定静态输入 shape 转换示例（以常见 `48×168` 输入为例，需按实际模型输入节点名与尺寸调整）：
+```bash
+converter_lite \
+  --fmk=ONNX \
+  --modelFile=plate_rec.onnx \
+  --outputFile=plate_rec \
+  --inputShape="input:1,3,48,168" \
+  --fp16=on
+```
+> **说明**：若 CRNN 含轻量 RNN 算子并在 NNRt 上局部回退 CPU，因模型仅 1~2 MB，手机 CPU 单次耗时约 3~8ms，可满足实时性要求；应用层只需配套约 20 行 CTC 贪心解码即可。
+
+### 2.3 M3 车辆 + 车牌双类联合检测模型（~5~6 MB）
+
+- **路线 A（推荐，0 人工标注伪标签微调）**：
+  1. 以公开中国车牌数据集 **CCPD2019 + CCPD2020**（原生带精准 `license_plate` 框）为主体，可混入少量自有行车视角实拍帧；
+  2. 离线使用高精大模型（如 `yolo11x` / `yolov8x`）批量扫描图片生成伪标签，将 `car/bus/truck/motorcycle` 合并为 `class 0: vehicle`，与原生的 `class 1: license_plate` 合并为 2 类 YOLO 标签；
+  3. 基于轻量主干（如 `yolov8n.pt`）抽取 2~5 万张覆盖昼夜/雨雾的图片微调 50~100 epochs，导出静态 shape（无内置 NMS）ONNX 后按 2.1 节命令转为 FP16 `.ms`。
+- **路线 B（零训练快速备选）**：
+  直接采用 `HyperLPR3` 或 `Chinese_license_plate_detection_recognition` 自带的轻量单类车牌检测（部分带 4 角点关键点）ONNX 转 `.ms`；代价是缺少整车框，无法直接框选无牌车或在车尾整框上按比例定位车标区域。
+
+### 2.4 模型存放与开源合规说明
+
+- **放置路径**：将转换后的 `.ms` 文件放置于 `entry/src/main/resources/rawfile/models/`（如 `yolov8n.ms`、`vehicle_plate.ms`、`plate_rec.ms`）。
+- **二进制治理**：`.ms` 二进制模型不直接提交至 Git 文本历史，应通过版本化下载脚本或 Git LFS 管理，且单包内置模型须严控体积，禁止将 >30 MB 未量化大模型打入 HAP。
+- **开源许可证自查（若计划公开发布商用）**：
+  - `HyperLPR3` 采用 **Apache-2.0** 协议，可商用；
+  - Ultralytics（`yolov8` / `yolo11`）代码默认 **AGPL-3.0**，闭源商用建议替换为 Apache-2.0 的 **YOLOX-nano** 或 **PP-YOLOE-s** 同理微调；
+  - **CCPD** 数据集标注限科研/学术用途，商用发布前应替换为自有行车采集或具备商用授权的数据集重新微调。
 
 ---
 
