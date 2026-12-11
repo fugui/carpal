@@ -34,6 +34,8 @@ struct Index {
   @State private currentRoad: string = '等待相机或录像启动...';
   @State private statusBanner: string = '正在初始化端侧视觉引擎...';
   @State private latencyMs: number = 0;
+  @State private detectedCount: number = 0;
+  @State private backendLabel: string = '加载中';
   @State private videoCurrentMs: number = 0;
   @State private videoDurationMs: number = 0;
   @State private encounters: EncounterRecord[] = [];
@@ -82,6 +84,7 @@ struct Index {
 
     await service.init();
     this.pipeline = service;
+    this.backendLabel = service.getDetectorBackendLabel();
     if (permResult.cameraGranted) {
       this.statusBanner = service.getModelStatusMessage();
       if (this.surfaceId && this.activeSourceType === 'LIVE_CAMERA' && !this.isRunning) {
@@ -100,6 +103,10 @@ struct Index {
 
   private handlePipelineResult(result: PipelineFrameResult): void {
     this.latestDetections = result.detections;
+    this.detectedCount = result.detections.length;
+    if (this.pipeline) {
+      this.backendLabel = this.pipeline.getDetectorBackendLabel();
+    }
     this.latestFrameWidth = result.frameWidth > 0 ? result.frameWidth : 1280;
     this.latestFrameHeight = result.frameHeight > 0 ? result.frameHeight : 720;
     this.latencyMs = result.latencyMs;
@@ -107,6 +114,14 @@ struct Index {
     this.statusBanner = result.statusMessage;
     this.currentRoad = result.sourceType === 'VIDEO_FILE' ? '录像回放分析' : '后置相机实时识别';
     this.redrawDetectionOverlay();
+  }
+
+  private async toggleDetectorBackend(): Promise<void> {
+    if (!this.pipeline) {
+      return;
+    }
+    this.backendLabel = await this.pipeline.toggleDetectorBackend();
+    this.statusBanner = this.pipeline.getModelStatusMessage();
   }
 
   private swapVideoPreviewPixelMap(nextPixelMap: image.PixelMap): void {
@@ -158,6 +173,7 @@ struct Index {
       await this.pipeline.stopActiveSource();
       this.isRunning = false;
       this.latestDetections = [];
+      this.detectedCount = 0;
       this.redrawDetectionOverlay();
       return;
     }
@@ -208,6 +224,7 @@ struct Index {
       this.surfaceId = '';
       this.isVideoPaused = false;
       this.latestDetections = [];
+      this.detectedCount = 0;
       this.redrawDetectionOverlay();
 
       const meta = await this.pipeline.openAndStartVideo(uri, this.videoMode);
@@ -292,10 +309,11 @@ struct Index {
       const strokeColor = isNewEnergy ? '#22C55E' : '#3B82F6';
 
       ctx.strokeStyle = strokeColor;
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 3;
       ctx.strokeRect(left, top, width, height);
 
-      const plateText = det.plateInfo?.plateNo ?? det.category;
+      const fallbackTag = `${det.category} ${Math.round(det.confidence * 100)}%`;
+      const plateText = det.plateInfo?.plateNo ?? fallbackTag;
       const brandText = det.brandModel ? ` ${det.brandModel}` : '';
       const label = `${plateText}${brandText}`;
       const labelY = Math.max(18, top - 4);
@@ -356,6 +374,9 @@ struct Index {
           .width('100%')
           .height('100%')
           .hitTestBehavior(HitTestMode.None)
+          .onReady(() => {
+            this.redrawDetectionOverlay();
+          })
           .onAreaChange((_oldArea: Area, newArea: Area) => {
             this.canvasWidth = Number(newArea.width);
             this.canvasHeight = Number(newArea.height);
@@ -363,11 +384,12 @@ struct Index {
           })
 
         // 顶部状态胶囊
-        Row({ space: 8 }) {
+        Flex({ wrap: FlexWrap.Wrap }) {
           Text(`温控: ${this.thermalState}`)
             .fontSize(11)
             .fontColor($r('app.color.hud_text_primary'))
             .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+            .margin({ right: 6, bottom: 4 })
             .backgroundColor('#AA0B0D10')
             .borderRadius(6)
 
@@ -375,6 +397,26 @@ struct Index {
             .fontSize(11)
             .fontColor($r('app.color.hud_accent'))
             .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+            .margin({ right: 6, bottom: 4 })
+            .backgroundColor('#AA0B0D10')
+            .borderRadius(6)
+
+          Text(`引擎: ${this.backendLabel}`)
+            .fontSize(11)
+            .fontColor($r('app.color.hud_text_primary'))
+            .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+            .margin({ right: 6, bottom: 4 })
+            .backgroundColor('#CC1E3A5F')
+            .borderRadius(6)
+            .onClick(() => {
+              this.toggleDetectorBackend();
+            })
+
+          Text(`车辆: ${this.detectedCount}`)
+            .fontSize(11)
+            .fontColor(this.detectedCount > 0 ? '#22C55E' : $r('app.color.hud_text_secondary'))
+            .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+            .margin({ right: 6, bottom: 4 })
             .backgroundColor('#AA0B0D10')
             .borderRadius(6)
 
@@ -385,11 +427,13 @@ struct Index {
               .fontSize(11)
               .fontColor($r('app.color.hud_text_primary'))
               .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+              .margin({ right: 6, bottom: 4 })
               .backgroundColor('#AA0B0D10')
               .borderRadius(6)
           }
         }
         .padding(10)
+        .hitTestBehavior(HitTestMode.Transparent)
 
         // 底部悬浮控制条
         Column() {
@@ -500,6 +544,7 @@ struct Index {
         // 状态与模型提示条
         Text(this.statusBanner)
           .fontSize(11)
+          .maxLines(2)
           .fontColor($r('app.color.hud_text_secondary'))
           .width('100%')
           .padding({ left: 16, right: 16, bottom: 8 })

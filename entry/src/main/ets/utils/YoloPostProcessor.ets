@@ -16,6 +16,172 @@ export interface YoloDecodeOptions {
   isChannelFirst?: boolean;
 }
 
+/** YOLO 输出张量健康度诊断结果 */
+export interface YoloOutputDiagnostics {
+  valid: boolean;
+  isDegenerate: boolean;
+  maxAnyScore: number;
+  maxVehicleScore: number;
+  reason: string;
+}
+
+/**
+ * 将 IEEE-754 半精度浮点（FP16）字节缓冲解码为 Float32Array。
+ */
+export function decodeFloat16ToFloat32(buffer: ArrayBuffer): Float32Array {
+  const count = Math.floor(buffer.byteLength / 2);
+  const src = new Uint16Array(buffer, 0, count);
+  const out = new Float32Array(count);
+
+  for (let i = 0; i < count; i++) {
+    const h = src[i];
+    const sign = (h & 0x8000) !== 0 ? -1 : 1;
+    const exp = (h >> 10) & 0x1f;
+    const frac = h & 0x03ff;
+
+    if (exp === 0) {
+      if (frac === 0) {
+        out[i] = sign === -1 ? -0 : 0;
+      } else {
+        out[i] = sign * Math.pow(2, -14) * (frac / 1024);
+      }
+    } else if (exp === 31) {
+      out[i] = frac === 0 ? sign * Infinity : NaN;
+    } else {
+      out[i] = sign * Math.pow(2, exp - 15) * (1 + frac / 1024);
+    }
+  }
+
+  return out;
+}
+
+/**
+ * 根据输出张量形状与原始字节长度自动区分 FP16 / FP32 并返回 Float32Array。
+ */
+export function decodeYoloOutputBuffer(buffer: ArrayBuffer, outputShape: number[]): Float32Array {
+  let expectedElements = outputShape.length > 0 ? 1 : 0;
+  for (let i = 0; i < outputShape.length; i++) {
+    expectedElements *= outputShape[i];
+  }
+  if (expectedElements > 0 && buffer.byteLength === expectedElements * 2) {
+    return decodeFloat16ToFloat32(buffer);
+  }
+  return new Float32Array(buffer);
+}
+
+/**
+ * 检查 YOLO 输出张量是否退化（全零、NaN/Inf 或越界垃圾数值），辅助运行时 NNRt→CPU 回退判断。
+ */
+export function analyzeYoloOutput(
+  outputData: Float32Array,
+  outputShape: number[],
+  isJointModel: boolean = false
+): YoloOutputDiagnostics {
+  const dims = extractMatrixDimensions(outputShape);
+  if (dims === null) {
+    return {
+      valid: false,
+      isDegenerate: true,
+      maxAnyScore: 0,
+      maxVehicleScore: 0,
+      reason: '输出张量维度不匹配'
+    };
+  }
+
+  const dim1 = dims[0];
+  const dim2 = dims[1];
+  const isChannelFirst = inferIsChannelFirst(dim1, dim2, isJointModel);
+  const numChannels = isChannelFirst ? dim1 : dim2;
+  const numAnchors = isChannelFirst ? dim2 : dim1;
+  if (numChannels <= 4 || numAnchors <= 0 || outputData.length < numChannels * numAnchors) {
+    return {
+      valid: false,
+      isDegenerate: true,
+      maxAnyScore: 0,
+      maxVehicleScore: 0,
+      reason: '输出张量长度不足'
+    };
+  }
+
+  const numClasses = numChannels - 4;
+  let maxAnyScore = 0;
+  let maxVehicleScore = 0;
+  let hasAnyScore = false;
+  let hasVehicleScore = false;
+
+  for (let anchorIdx = 0; anchorIdx < numAnchors; anchorIdx++) {
+    for (let c = 0; c < 4; c++) {
+      const coord = readTensorValue(outputData, c, anchorIdx, numChannels, numAnchors, isChannelFirst);
+      if (!Number.isFinite(coord)) {
+        return {
+          valid: true,
+          isDegenerate: true,
+          maxAnyScore: hasAnyScore ? maxAnyScore : 0,
+          maxVehicleScore: hasVehicleScore ? maxVehicleScore : 0,
+          reason: '输出坐标包含 NaN/Inf'
+        };
+      }
+    }
+
+    for (let cls = 0; cls < numClasses; cls++) {
+      const score = readTensorValue(
+        outputData,
+        4 + cls,
+        anchorIdx,
+        numChannels,
+        numAnchors,
+        isChannelFirst
+      );
+      if (!Number.isFinite(score)) {
+        return {
+          valid: true,
+          isDegenerate: true,
+          maxAnyScore: hasAnyScore ? maxAnyScore : 0,
+          maxVehicleScore: hasVehicleScore ? maxVehicleScore : 0,
+          reason: '输出分值包含 NaN/Inf'
+        };
+      }
+      if (score < -0.5 || score > 1.5) {
+        return {
+          valid: true,
+          isDegenerate: true,
+          maxAnyScore: hasAnyScore ? maxAnyScore : 0,
+          maxVehicleScore: hasVehicleScore ? maxVehicleScore : 0,
+          reason: '输出分值超出概率区间'
+        };
+      }
+      if (!hasAnyScore || score > maxAnyScore) {
+        maxAnyScore = score;
+        hasAnyScore = true;
+      }
+      if (mapClassIdToVehicleCategory(cls, isJointModel) !== null) {
+        if (!hasVehicleScore || score > maxVehicleScore) {
+          maxVehicleScore = score;
+          hasVehicleScore = true;
+        }
+      }
+    }
+  }
+
+  if (!hasAnyScore || maxAnyScore <= 0.0001) {
+    return {
+      valid: true,
+      isDegenerate: true,
+      maxAnyScore: hasAnyScore ? maxAnyScore : 0,
+      maxVehicleScore: hasVehicleScore ? maxVehicleScore : 0,
+      reason: '输出全零或置信度过低'
+    };
+  }
+
+  return {
+    valid: true,
+    isDegenerate: false,
+    maxAnyScore: maxAnyScore,
+    maxVehicleScore: hasVehicleScore ? maxVehicleScore : 0,
+    reason: 'ok'
+  };
+}
+
 /**
  * 将模型类别 ID 映射为 CarPal 车辆/车牌领域枚举。
  * - 通用 COCO 模型（isJointModel=false）：仅保留 car(2), motorcycle(3), bus(5), truck(7)
@@ -233,11 +399,14 @@ function inferIsChannelFirst(dim1: number, dim2: number, isJointModel: boolean):
 }
 
 function extractMatrixDimensions(outputShape: number[]): number[] | null {
-  if (outputShape.length === 2) {
-    return [outputShape[0], outputShape[1]];
+  const nonUnitDims: number[] = [];
+  for (let i = 0; i < outputShape.length; i++) {
+    if (outputShape[i] !== 1) {
+      nonUnitDims.push(outputShape[i]);
+    }
   }
-  if (outputShape.length === 3 && outputShape[0] === 1) {
-    return [outputShape[1], outputShape[2]];
+  if (nonUnitDims.length === 2) {
+    return [nonUnitDims[0], nonUnitDims[1]];
   }
   return null;
 }

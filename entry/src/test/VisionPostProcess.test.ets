@@ -10,8 +10,11 @@ import {
   selectTopKCandidates
 } from '../main/ets/utils/VisionGeometry';
 import {
+  analyzeYoloOutput,
   applyClassWiseNms,
+  decodeFloat16ToFloat32,
   decodeYoloOutput,
+  decodeYoloOutputBuffer,
   mapClassIdToVehicleCategory
 } from '../main/ets/utils/YoloPostProcessor';
 
@@ -227,6 +230,83 @@ export default function visionPostProcessTest(): void {
       expect(matchBrandModel(['粤B·5V985', 'MODEL Y'])).assertEqual('Model Y');
       expect(matchBrandModel(['一汽奥迪 Q5L'])).assertEqual('一汽奥迪');
       expect(matchBrandModel(['粤B·5V985'])).assertUndefined();
+    });
+
+    it('decode_yolo_output_handles_4d_squeezed_shapes', 0, () => {
+      const transform = computeLetterboxTransform(1280, 720, 640, 640);
+      const numChannels = 84;
+      const numAnchors = 4;
+
+      const colMajor = new Float32Array(numChannels * numAnchors);
+      colMajor[0 * numAnchors + 1] = 320;
+      colMajor[1 * numAnchors + 1] = 320;
+      colMajor[2 * numAnchors + 1] = 200;
+      colMajor[3 * numAnchors + 1] = 120;
+      colMajor[(4 + 2) * numAnchors + 1] = 0.85;
+
+      const res4dChannelFirst = decodeYoloOutput(colMajor, [1, numChannels, numAnchors, 1], transform);
+      expect(res4dChannelFirst.length).assertEqual(1);
+      expect(res4dChannelFirst[0].category).assertEqual(VehicleCategory.CAR);
+
+      const rowMajor = new Float32Array(numAnchors * numChannels);
+      rowMajor[1 * numChannels + 0] = 320;
+      rowMajor[1 * numChannels + 1] = 320;
+      rowMajor[1 * numChannels + 2] = 200;
+      rowMajor[1 * numChannels + 3] = 120;
+      rowMajor[1 * numChannels + (4 + 2)] = 0.82;
+
+      const res4dRowMajor = decodeYoloOutput(rowMajor, [1, 1, numAnchors, numChannels], transform);
+      expect(res4dRowMajor.length).assertEqual(1);
+      expect(res4dRowMajor[0].category).assertEqual(VehicleCategory.CAR);
+    });
+
+    it('decode_float16_buffer_converts_half_precision_accurately', 0, () => {
+      // IEEE-754 FP16: 0.0 (0x0000), 0.5 (0x3800), 1.0 (0x3C00), -1.5 (0xBE00), 320.0 (0x5D00)
+      const fp16 = new Uint16Array([0x0000, 0x3800, 0x3c00, 0xbe00, 0x5d00]);
+      const decoded = decodeFloat16ToFloat32(fp16.buffer);
+      expect(decoded.length).assertEqual(5);
+      expect(Math.abs(decoded[0] - 0.0) < 0.0001).assertTrue();
+      expect(Math.abs(decoded[1] - 0.5) < 0.0001).assertTrue();
+      expect(Math.abs(decoded[2] - 1.0) < 0.0001).assertTrue();
+      expect(Math.abs(decoded[3] + 1.5) < 0.0001).assertTrue();
+      expect(Math.abs(decoded[4] - 320.0) < 0.01).assertTrue();
+
+      const autoFp16 = decodeYoloOutputBuffer(fp16.buffer, [1, 5, 1]);
+      expect(Math.abs(autoFp16[4] - 320.0) < 0.01).assertTrue();
+
+      const fp32 = new Float32Array([0.0, 0.5, 1.0, -1.5, 320.0]);
+      const autoFp32 = decodeYoloOutputBuffer(fp32.buffer, [1, 5, 1]);
+      expect(Math.abs(autoFp32[4] - 320.0) < 0.0001).assertTrue();
+    });
+
+    it('analyze_yolo_output_detects_normal_zero_nan_and_out_of_range', 0, () => {
+      const numChannels = 84;
+      const numAnchors = 2;
+
+      const normal = new Float32Array(numChannels * numAnchors);
+      normal[0 * numAnchors + 0] = 320;
+      normal[1 * numAnchors + 0] = 320;
+      normal[2 * numAnchors + 0] = 160;
+      normal[3 * numAnchors + 0] = 100;
+      normal[(4 + 2) * numAnchors + 0] = 0.72;
+      const normalDiag = analyzeYoloOutput(normal, [1, numChannels, numAnchors], false);
+      expect(normalDiag.valid).assertTrue();
+      expect(normalDiag.isDegenerate).assertFalse();
+      expect(Math.abs(normalDiag.maxVehicleScore - 0.72) < 0.001).assertTrue();
+
+      const allZero = new Float32Array(numChannels * numAnchors);
+      const zeroDiag = analyzeYoloOutput(allZero, [1, numChannels, numAnchors], false);
+      expect(zeroDiag.isDegenerate).assertTrue();
+
+      const withNan = new Float32Array(numChannels * numAnchors);
+      withNan[(4 + 2) * numAnchors + 0] = Number.NaN;
+      const nanDiag = analyzeYoloOutput(withNan, [1, numChannels, numAnchors], false);
+      expect(nanDiag.isDegenerate).assertTrue();
+
+      const garbage = new Float32Array(numChannels * numAnchors);
+      garbage[(4 + 2) * numAnchors + 0] = 12.5;
+      const garbageDiag = analyzeYoloOutput(garbage, [1, numChannels, numAnchors], false);
+      expect(garbageDiag.isDegenerate).assertTrue();
     });
   });
 }

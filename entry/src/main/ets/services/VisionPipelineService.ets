@@ -74,6 +74,25 @@ export class VisionPipelineService {
     return this.modelStatusMessage;
   }
 
+  getDetectorBackendLabel(): string {
+    return this.detector.getBackendLabel();
+  }
+
+  async toggleDetectorBackend(): Promise<string> {
+    if (!this.detector.isReady()) {
+      return this.detector.getBackendLabel();
+    }
+    const targetNnrt = !this.detector.isUsingNnrt();
+    try {
+      await this.detector.switchBackend(targetNnrt);
+      this.modelStatusMessage = `检测已就绪 (${this.detector.getBackendLabel()})`;
+    } catch (error) {
+      const err = error as Error;
+      this.modelStatusMessage = `切换推理后端失败: ${err.message}`;
+    }
+    return this.detector.getBackendLabel();
+  }
+
   async init(): Promise<void> {
     // 1. 初始化车辆检测模型（若 rawfile 尚未放置 .ms 模型，不阻塞预览与录像调试）
     try {
@@ -184,11 +203,15 @@ export class VisionPipelineService {
     }
 
     let detections: DetectionResult[] = [];
+    let frameStatusMessage = this.modelStatusMessage;
     if (this.detector.isReady()) {
       try {
         detections = await this.detector.detect(pixelMap);
+        this.modelStatusMessage = `检测已就绪 (${this.detector.getBackendLabel()})`;
+        frameStatusMessage = this.detector.getLastDiagnosticSummary();
       } catch (error) {
         const err = error as BusinessError;
+        frameStatusMessage = `推理异常(${this.detector.getBackendLabel()}): ${err.message}`;
         hilog.warn(DOMAIN, TAG, '模型推理异常 code=%{public}d msg=%{public}s', err.code, err.message);
       }
     }
@@ -200,8 +223,18 @@ export class VisionPipelineService {
         frameH,
         MAX_OCR_VEHICLES_PER_FRAME
       );
+      let firstRawOcrSnippet = '';
+      let matchedAnyPlate = false;
       for (let i = 0; i < topCandidates.length; i++) {
         await this.enrichDetectionWithOcr(pixelMap, topCandidates[i], frameW, frameH);
+        if (topCandidates[i].plateInfo) {
+          matchedAnyPlate = true;
+        } else if (!firstRawOcrSnippet && topCandidates[i].rawOcrTexts.length > 0) {
+          firstRawOcrSnippet = topCandidates[i].rawOcrTexts.join(' ').slice(0, 24);
+        }
+      }
+      if (!matchedAnyPlate && firstRawOcrSnippet) {
+        frameStatusMessage = `${frameStatusMessage} | OCR:[${firstRawOcrSnippet}]`;
       }
     }
 
@@ -217,7 +250,7 @@ export class VisionPipelineService {
         timestamp: timestamp,
         sourceType: sourceType,
         encounters: this.getSortedEncounters(),
-        statusMessage: this.modelStatusMessage
+        statusMessage: frameStatusMessage
       });
     }
   }

@@ -4,18 +4,28 @@ import { image } from '@kit.ImageKit';
 import { mindSporeLite } from '@kit.MindSporeLiteKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { CarPalError, CarPalErrorCode, DetectionResult } from '../models/CarPalTypes';
-import { preprocessPixelsToYoloInput } from '../utils/VisionGeometry';
-import { decodeYoloOutput } from '../utils/YoloPostProcessor';
+import { preprocessPixelsToYoloInput, YoloInputTensorData } from '../utils/VisionGeometry';
+import {
+  analyzeYoloOutput,
+  decodeYoloOutput,
+  decodeYoloOutputBuffer,
+  YoloOutputDiagnostics
+} from '../utils/YoloPostProcessor';
 import { IVehicleDetector } from './ServiceContracts';
 
 const DOMAIN = 0x0001;
 const TAG = 'CarPalVehicleDetector';
 const DEFAULT_INPUT_SIZE = 640;
 
+interface PredictRunResult {
+  detections: DetectionResult[];
+  diagnostics: YoloOutputDiagnostics;
+}
+
 /**
  * 基于 MindSpore Lite + NNRt 的端侧轻量化车辆检测器。
  * - 优先尝试 `['nnrt', 'cpu']` 调度 NPU 加速；
- * - 若设备 NNRt 不支持模型内特定算子，自动回退至纯 `['cpu']` 上下文保证可用性。
+ * - 加载失败或运行时 NNRt 输出异常/退化时自动回退至纯 `['cpu']` 上下文保证可用性。
  */
 export class VehicleDetector implements IVehicleDetector {
   private readonly context: common.Context;
@@ -25,6 +35,9 @@ export class VehicleDetector implements IVehicleDetector {
   private isNhwc: boolean = false;
   private isJointModel: boolean = false;
   private backendLabel: string = '未加载';
+  private loadedModelPath: string = '';
+  private usingNnrt: boolean = false;
+  private lastDiagnosticSummary: string = '模型未初始化';
 
   constructor(context: common.Context, isJointModel: boolean = false) {
     this.context = context;
@@ -35,57 +48,53 @@ export class VehicleDetector implements IVehicleDetector {
     return this.model !== undefined;
   }
 
+  isUsingNnrt(): boolean {
+    return this.usingNnrt;
+  }
+
   getBackendLabel(): string {
     return this.backendLabel;
   }
 
-  async init(modelRawfilePath: string): Promise<void> {
+  getLastDiagnosticSummary(): string {
+    return this.lastDiagnosticSummary;
+  }
+
+  async init(modelRawfilePath: string, preferNnrt: boolean = true): Promise<void> {
     await this.release();
+    this.loadedModelPath = modelRawfilePath;
 
-    let modelBuffer: ArrayBuffer;
-    try {
-      const rawBytes = await this.context.resourceManager.getRawFileContent(modelRawfilePath);
-      modelBuffer = rawBytes.buffer.slice(
-        rawBytes.byteOffset,
-        rawBytes.byteOffset + rawBytes.byteLength
-      );
-    } catch (error) {
-      const err = error as BusinessError;
-      throw new CarPalError(
-        CarPalErrorCode.ERR_MODEL_LOAD_FAILED,
-        `读取 rawfile 模型失败 (${modelRawfilePath}): ${err.message}`
-      );
-    }
-
+    const modelBuffer = await this.loadModelBufferFromRawfile(modelRawfilePath);
     let loadedModel: mindSporeLite.Model | undefined = undefined;
-    try {
-      const nnrtContext = this.buildNnrtContext();
-      loadedModel = await mindSporeLite.loadModelFromBuffer(modelBuffer, nnrtContext);
-      this.backendLabel = 'NNRt/NPU';
-    } catch (nnrtError) {
-      const err = nnrtError as BusinessError;
-      hilog.warn(
-        DOMAIN,
-        TAG,
-        'NNRt 加载失败，自动回退 CPU 推理 code=%{public}d msg=%{public}s',
-        err.code,
-        err.message
-      );
+
+    if (preferNnrt) {
       try {
-        const cpuContext = this.buildCpuContext();
-        loadedModel = await mindSporeLite.loadModelFromBuffer(modelBuffer, cpuContext);
-        this.backendLabel = 'CPU(回退)';
-      } catch (cpuError) {
-        const cErr = cpuError as BusinessError;
-        throw new CarPalError(
-          CarPalErrorCode.ERR_MODEL_LOAD_FAILED,
-          `MindSpore 模型初始化失败 (${cErr.code}): ${cErr.message}`
+        const nnrtContext = this.buildNnrtContext();
+        loadedModel = await mindSporeLite.loadModelFromBuffer(modelBuffer, nnrtContext);
+        this.backendLabel = 'NNRt/NPU';
+        this.usingNnrt = true;
+      } catch (nnrtError) {
+        const err = nnrtError as BusinessError;
+        hilog.warn(
+          DOMAIN,
+          TAG,
+          'NNRt 加载失败，自动回退 CPU 推理 code=%{public}d msg=%{public}s',
+          err.code,
+          err.message
         );
+        loadedModel = await this.loadCpuModelFromBuffer(modelBuffer);
+        this.backendLabel = 'CPU(回退)';
+        this.usingNnrt = false;
       }
+    } else {
+      loadedModel = await this.loadCpuModelFromBuffer(modelBuffer);
+      this.backendLabel = 'CPU';
+      this.usingNnrt = false;
     }
 
     this.model = loadedModel;
     this.inspectInputShape(loadedModel);
+    this.lastDiagnosticSummary = `检测已就绪 (${this.backendLabel})`;
     hilog.info(
       DOMAIN,
       TAG,
@@ -95,6 +104,13 @@ export class VehicleDetector implements IVehicleDetector {
       this.inputHeight,
       this.isNhwc ? 'true' : 'false'
     );
+  }
+
+  async switchBackend(preferNnrt: boolean): Promise<void> {
+    if (!this.loadedModelPath) {
+      return;
+    }
+    await this.init(this.loadedModelPath, preferNnrt);
   }
 
   async detect(pixelMap: image.PixelMap): Promise<DetectionResult[]> {
@@ -112,11 +128,19 @@ export class VehicleDetector implements IVehicleDetector {
       return [];
     }
 
-    const bufferSize = srcWidth * srcHeight * 4;
-    const pixelBuffer = new ArrayBuffer(bufferSize);
-    await pixelMap.readPixelsToBuffer(pixelBuffer);
-    const pixels = new Uint8Array(pixelBuffer);
-    const isBgra = imageInfo.pixelFormat === image.PixelMapFormat.BGRA_8888;
+    // 使用 readPixels(PositionArea) 统一将 RGB_565/RGBA_8888/BGRA_8888 等非 YUV PixelMap 转为紧凑 BGRA_8888
+    const area: image.PositionArea = {
+      pixels: new ArrayBuffer(srcWidth * srcHeight * 4),
+      offset: 0,
+      stride: srcWidth * 4,
+      region: {
+        x: 0,
+        y: 0,
+        size: { width: srcWidth, height: srcHeight }
+      }
+    };
+    await pixelMap.readPixels(area);
+    const pixels = new Uint8Array(area.pixels);
 
     const prepared = preprocessPixelsToYoloInput(
       pixels,
@@ -124,38 +148,153 @@ export class VehicleDetector implements IVehicleDetector {
       srcHeight,
       this.inputWidth,
       this.inputHeight,
-      isBgra,
+      true,
       this.isNhwc
     );
 
-    const inputs = this.model.getInputs();
-    if (!inputs || inputs.length === 0) {
+    let runResult: PredictRunResult | undefined = undefined;
+    let firstErrorReason = '';
+
+    try {
+      runResult = await this.runModelPredict(prepared);
+    } catch (error) {
+      const err = error as BusinessError;
+      firstErrorReason = `${err.code}:${err.message}`;
+      if (!this.usingNnrt) {
+        throw error;
+      }
+    }
+
+    // 若 NNRt 推理抛出异常或输出全零/NaN/越界垃圾数值，自动切换至纯 CPU 并立即重跑当前帧
+    if (this.usingNnrt && (!runResult || runResult.diagnostics.isDegenerate)) {
+      const reason = runResult ? runResult.diagnostics.reason : firstErrorReason;
+      hilog.warn(
+        DOMAIN,
+        TAG,
+        'NNRt 运行时推理异常或输出退化 (%{public}s)，自动切换 CPU 重新推理',
+        reason
+      );
+      await this.fallbackToCpuOnRuntimeError();
+      runResult = await this.runModelPredict(prepared);
+    }
+
+    if (!runResult) {
       return [];
     }
-    inputs[0].setData(prepared.data.buffer);
 
-    const outputs = await this.model.predict(inputs);
-    if (!outputs || outputs.length === 0) {
-      return [];
-    }
+    const diag = runResult.diagnostics;
+    const maxScorePct = Math.round(diag.maxVehicleScore * 100);
+    const suffix = diag.isDegenerate ? ` (${diag.reason})` : '';
+    this.lastDiagnosticSummary =
+      `[${this.backendLabel}] 帧${srcWidth}x${srcHeight}(fmt=${imageInfo.pixelFormat}) ` +
+      `检出${runResult.detections.length}车 车类最高${maxScorePct}%${suffix}`;
 
-    const rawOutputBuffer = outputs[0].getData();
-    const outputFloat = new Float32Array(rawOutputBuffer);
-    const outputShape = outputs[0].shape;
-
-    return decodeYoloOutput(outputFloat, outputShape, prepared.transform, {
-      confThreshold: 0.35,
-      iouThreshold: 0.45,
-      minVehicleWidthPx: 100,
-      minPlateHeightPx: 16,
-      maxDetections: 20,
-      isJointModel: this.isJointModel
-    });
+    return runResult.detections;
   }
 
   async release(): Promise<void> {
     this.model = undefined;
+    this.usingNnrt = false;
     this.backendLabel = '未加载';
+  }
+
+  private async runModelPredict(prepared: YoloInputTensorData): Promise<PredictRunResult> {
+    if (!this.model) {
+      throw new CarPalError(
+        CarPalErrorCode.ERR_MODEL_LOAD_FAILED,
+        '检测模型尚未初始化'
+      );
+    }
+
+    const inputs = this.model.getInputs();
+    if (!inputs || inputs.length === 0) {
+      return {
+        detections: [],
+        diagnostics: {
+          valid: false,
+          isDegenerate: true,
+          maxAnyScore: 0,
+          maxVehicleScore: 0,
+          reason: '模型输入张量为空'
+        }
+      };
+    }
+
+    inputs[0].setData(prepared.data.buffer);
+    const outputs = await this.model.predict(inputs);
+    if (!outputs || outputs.length === 0) {
+      return {
+        detections: [],
+        diagnostics: {
+          valid: false,
+          isDegenerate: true,
+          maxAnyScore: 0,
+          maxVehicleScore: 0,
+          reason: '模型输出张量为空'
+        }
+      };
+    }
+
+    const rawOutputBuffer = outputs[0].getData();
+    const outputShape = outputs[0].shape;
+    const outputFloat = decodeYoloOutputBuffer(rawOutputBuffer, outputShape);
+    const diagnostics = analyzeYoloOutput(outputFloat, outputShape, this.isJointModel);
+
+    const detections = decodeYoloOutput(outputFloat, outputShape, prepared.transform, {
+      confThreshold: 0.28,
+      iouThreshold: 0.45,
+      minVehicleWidthPx: 48,
+      minPlateHeightPx: 16,
+      maxDetections: 20,
+      isJointModel: this.isJointModel
+    });
+
+    return {
+      detections: detections,
+      diagnostics: diagnostics
+    };
+  }
+
+  private async fallbackToCpuOnRuntimeError(): Promise<void> {
+    if (!this.loadedModelPath) {
+      return;
+    }
+    this.model = undefined;
+    const modelBuffer = await this.loadModelBufferFromRawfile(this.loadedModelPath);
+    const cpuModel = await this.loadCpuModelFromBuffer(modelBuffer);
+    this.model = cpuModel;
+    this.usingNnrt = false;
+    this.backendLabel = 'CPU(自动回退)';
+    this.inspectInputShape(cpuModel);
+  }
+
+  private async loadModelBufferFromRawfile(modelRawfilePath: string): Promise<ArrayBuffer> {
+    try {
+      const rawBytes = await this.context.resourceManager.getRawFileContent(modelRawfilePath);
+      return rawBytes.buffer.slice(
+        rawBytes.byteOffset,
+        rawBytes.byteOffset + rawBytes.byteLength
+      );
+    } catch (error) {
+      const err = error as BusinessError;
+      throw new CarPalError(
+        CarPalErrorCode.ERR_MODEL_LOAD_FAILED,
+        `读取 rawfile 模型失败 (${modelRawfilePath}): ${err.message}`
+      );
+    }
+  }
+
+  private async loadCpuModelFromBuffer(modelBuffer: ArrayBuffer): Promise<mindSporeLite.Model> {
+    try {
+      const cpuContext = this.buildCpuContext();
+      return await mindSporeLite.loadModelFromBuffer(modelBuffer, cpuContext);
+    } catch (cpuError) {
+      const cErr = cpuError as BusinessError;
+      throw new CarPalError(
+        CarPalErrorCode.ERR_MODEL_LOAD_FAILED,
+        `MindSpore 模型初始化失败 (${cErr.code}): ${cErr.message}`
+      );
+    }
   }
 
   private buildNnrtContext(): mindSporeLite.Context {
