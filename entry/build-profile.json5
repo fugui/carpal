@@ -18,9 +18,12 @@
           "IS_DEBUG": false
         },
         "obfuscation": {
-          "ruleFiles": [
-            "./obfuscation-rules.txt"
-          ]
+          "ruleOptions": {
+            "enable": true,
+            "files": [
+              "./obfuscation-rules.txt"
+            ]
+          }
         }
       }
     }
