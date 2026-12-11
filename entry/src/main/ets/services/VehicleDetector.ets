@@ -7,9 +7,13 @@ import { CarPalError, CarPalErrorCode, DetectionResult } from '../models/CarPalT
 import { preprocessPixelsToYoloInput, YoloInputTensorData } from '../utils/VisionGeometry';
 import {
   analyzeYoloOutput,
+  analyzeYoloRawHeads,
   decodeYoloOutput,
   decodeYoloOutputBuffer,
+  decodeYoloRawHeads,
   encodeFloat32ToFloat16,
+  RawYoloHeadTensor,
+  YoloDecodeOptions,
   YoloOutputDiagnostics
 } from '../utils/YoloPostProcessor';
 import { IVehicleDetector } from './ServiceContracts';
@@ -212,7 +216,16 @@ export class VehicleDetector implements IVehicleDetector {
         reason
       );
       await this.fallbackToCpuOnRuntimeError(reason);
-      runResult = await this.runModelPredict(prepared);
+      const cpuPrepared = preprocessPixelsToYoloInput(
+        pixels,
+        srcWidth,
+        srcHeight,
+        this.inputWidth,
+        this.inputHeight,
+        true,
+        this.isNhwc
+      );
+      runResult = await this.runModelPredict(cpuPrepared);
     }
 
     if (!runResult) {
@@ -280,24 +293,57 @@ export class VehicleDetector implements IVehicleDetector {
       };
     }
 
-    const rawOutputBuffer = outputs[0].getData();
-    const outputShape = outputs[0].shape;
-    const outputFloat = decodeYoloOutputBuffer(rawOutputBuffer, outputShape);
-    const diagnostics = analyzeYoloOutput(outputFloat, outputShape, this.isJointModel);
-
-    const detections = decodeYoloOutput(outputFloat, outputShape, prepared.transform, {
+    const decodeOptions: YoloDecodeOptions = {
       confThreshold: 0.28,
       iouThreshold: 0.45,
       minVehicleWidthPx: 48,
       minPlateHeightPx: 16,
       maxDetections: 20,
       isJointModel: this.isJointModel
-    });
+    };
+
+    if (outputs.length >= 6) {
+      const rawHeads: RawYoloHeadTensor[] = [];
+      for (let i = 0; i < outputs.length; i++) {
+        const outTensor = outputs[i];
+        const shape = outTensor.shape;
+        const floatBuf = decodeYoloOutputBuffer(outTensor.getData(), shape);
+        rawHeads.push({
+          data: floatBuf,
+          shape: shape
+        });
+      }
+      const rawDiag = analyzeYoloRawHeads(rawHeads, this.isJointModel);
+      const rawDetections = decodeYoloRawHeads(rawHeads, prepared.transform, decodeOptions);
+      if (rawDiag.isDegenerate) {
+        rawDiag.reason = `${rawDiag.reason}(${this.formatInputSpec()},o=${outputs.length})`;
+      }
+      return {
+        detections: rawDetections,
+        diagnostics: rawDiag
+      };
+    }
+
+    const rawOutputBuffer = outputs[0].getData();
+    const outputShape = outputs[0].shape;
+    const outputFloat = decodeYoloOutputBuffer(rawOutputBuffer, outputShape);
+    const diagnostics = analyzeYoloOutput(outputFloat, outputShape, this.isJointModel);
+    if (diagnostics.isDegenerate) {
+      diagnostics.reason = `${diagnostics.reason}(${this.formatInputSpec()},o=${outputs.length})`;
+    }
+
+    const detections = decodeYoloOutput(outputFloat, outputShape, prepared.transform, decodeOptions);
 
     return {
       detections: detections,
       diagnostics: diagnostics
     };
+  }
+
+  private formatInputSpec(): string {
+    const layout = this.isNhwc ? 'NHWC' : 'NCHW';
+    const dt = this.inputExpectsFp16 ? '16' : '32';
+    return `${layout}${this.inputWidth}f${dt}`;
   }
 
   private async fallbackToCpuOnRuntimeError(reason: string): Promise<void> {

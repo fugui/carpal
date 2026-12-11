@@ -544,7 +544,7 @@ struct Index {
         // 状态与模型提示条
         Text(this.statusBanner)
           .fontSize(11)
-          .maxLines(2)
+          .maxLines(3)
           .fontColor($r('app.color.hud_text_secondary'))
           .width('100%')
           .padding({ left: 16, right: 16, bottom: 8 })

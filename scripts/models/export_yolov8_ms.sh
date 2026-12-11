@@ -18,6 +18,8 @@ OUTPUT_DIR="$REPO_ROOT/entry/src/main/resources/rawfile/models"
 TOOLS_DIR="${CARPAL_MODEL_TOOLS_DIR:-$HOME/.cache/carpal-model-tools}"
 WORK_DIR=""
 SKIP_VERIFY="false"
+RAW_HEAD="false"
+OPTIMIZE="general"
 
 usage() {
   cat <<'EOF'
@@ -31,6 +33,8 @@ usage() {
   --opset <int>              ONNX opset 版本（默认：12）
   --precision <fp16|fp32>    转换精度，推荐 fp16（默认：fp16）
   --input-format <NCHW|NHWC> 输出 .ms 模型输入张量排布（默认：NCHW）
+  --raw-head                 裁剪末尾 DFL/Softmax/Reshape 后处理，导出纯 CNN 6 输出 Raw-Head（推荐 NPU）
+  --optimize <mode>          converter_lite 优化模式（默认：general）
   --mslite-version <ver>     MindSpore Lite 工具包版本（默认：2.2.14）
   --output-dir <dir>         产物输出目录（默认：entry/src/main/resources/rawfile/models）
   --tools-dir <dir>          工具与虚拟环境缓存目录（默认：$HOME/.cache/carpal-model-tools）
@@ -40,7 +44,7 @@ usage() {
 
 示例：
   ./scripts/models/export_yolov8_ms.sh
-  ./scripts/models/export_yolov8_ms.sh --model yolov8n --precision fp16 --imgsz 640
+  ./scripts/models/export_yolov8_ms.sh --model yolov8n --imgsz 480 --precision fp32 --input-format NHWC --raw-head
   ./scripts/models/export_yolov8_ms.sh --model /path/to/custom.pt --output-name vehicle_plate
 EOF
 }
@@ -90,6 +94,14 @@ while [[ $# -gt 0 ]]; do
     --skip-verify)
       SKIP_VERIFY="true"
       shift
+      ;;
+    --raw-head)
+      RAW_HEAD="true"
+      shift
+      ;;
+    --optimize)
+      OPTIMIZE="${2:?缺少 --optimize 参数值}"
+      shift 2
       ;;
     -h|--help)
       usage
@@ -178,13 +190,19 @@ echo "============================================================"
 ONNX_FILE="$WORK_DIR/${OUTPUT_NAME}.patched.onnx"
 ONNX_META="$WORK_DIR/${OUTPUT_NAME}.onnx.meta.json"
 
-"$VENV_PY" "$SCRIPT_DIR/export_onnx.py" \
-  --model "$MODEL" \
-  --output-onnx "$ONNX_FILE" \
-  --imgsz "$IMGSZ" \
-  --opset "$OPSET" \
-  --work-dir "$WORK_DIR" \
+ONNX_ARGS=(
+  --model "$MODEL"
+  --output-onnx "$ONNX_FILE"
+  --imgsz "$IMGSZ"
+  --opset "$OPSET"
+  --work-dir "$WORK_DIR"
   --meta-out "$ONNX_META"
+)
+if [[ "$RAW_HEAD" == "true" ]]; then
+  ONNX_ARGS+=(--raw-head)
+fi
+
+"$VENV_PY" "$SCRIPT_DIR/export_onnx.py" "${ONNX_ARGS[@]}"
 
 # 从 ONNX 元信息动态构造 converter_lite 所需的静态 --inputShape 参数（如 "images:1,3,640,640"）
 INPUT_SHAPE_ARG="$("$VENV_PY" -c '
@@ -216,7 +234,7 @@ TARGET_META="$OUTPUT_DIR/${OUTPUT_NAME}.meta.json"
 # converter_lite 产出的 .ms 默认权限为 0400（只读），重复执行前先清理旧文件避免写入失败
 rm -f "$WORK_MS" "$TARGET_MS"
 
-echo "[模型转换] inputShape=\"$INPUT_SHAPE_ARG\" | inputDataFormat=$INPUT_FORMAT | fp16=$FP16_FLAG"
+echo "[模型转换] inputShape=\"$INPUT_SHAPE_ARG\" | inputDataFormat=$INPUT_FORMAT | fp16=$FP16_FLAG | optimize=$OPTIMIZE | rawHead=$RAW_HEAD"
 LD_LIBRARY_PATH="$MSLITE_DIR/tools/converter/lib:${LD_LIBRARY_PATH:-}" \
   "$CONVERTER_BIN" \
   --fmk=ONNX \
@@ -224,6 +242,7 @@ LD_LIBRARY_PATH="$MSLITE_DIR/tools/converter/lib:${LD_LIBRARY_PATH:-}" \
   --outputFile="$WORK_MS_PREFIX" \
   --inputShape="$INPUT_SHAPE_ARG" \
   --inputDataFormat="$INPUT_FORMAT" \
+  --optimize="$OPTIMIZE" \
   --saveType=MINDIR_LITE \
   --fp16="$FP16_FLAG"
 

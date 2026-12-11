@@ -2,12 +2,18 @@
   "modelName": "yolov8n",
   "sourceModel": "yolov8n.pt",
   "msliteVersion": "2.2.14",
-  "precision": "fp16",
+  "precision": "fp32",
   "opset": 12,
+  "headMode": "raw_6_heads",
+  "rawHeadStrides": [
+    8,
+    16,
+    32
+  ],
   "fileName": "yolov8n.ms",
-  "fileSizeBytes": 6444928,
-  "fileSizeMB": 6.146,
-  "sha256": "a10f1fe20a63e6d7bb2c451e9bdd4a00f356af3d3a1f523368a5bd3e81650343",
+  "fileSizeBytes": 12658984,
+  "fileSizeMB": 12.073,
+  "sha256": "600b0897182fda18814c9ea92d39f89825a7e0dc0a12c722b412a7e1d3a8218b",
   "onnxInputs": [
     {
       "name": "images",
@@ -15,33 +21,117 @@
       "shape": [
         1,
         3,
-        640,
-        640
+        480,
+        480
       ]
     }
   ],
   "onnxOutputs": [
     {
-      "name": "output0",
+      "name": "/model.22/cv2.0/cv2.0.2/Conv_output_0",
       "dtype": "float32",
       "shape": [
         1,
-        84,
-        8400
+        64,
+        60,
+        60
+      ]
+    },
+    {
+      "name": "/model.22/cv3.0/cv3.0.2/Conv_output_0",
+      "dtype": "float32",
+      "shape": [
+        1,
+        80,
+        60,
+        60
+      ]
+    },
+    {
+      "name": "/model.22/cv2.1/cv2.1.2/Conv_output_0",
+      "dtype": "float32",
+      "shape": [
+        1,
+        64,
+        30,
+        30
+      ]
+    },
+    {
+      "name": "/model.22/cv3.1/cv3.1.2/Conv_output_0",
+      "dtype": "float32",
+      "shape": [
+        1,
+        80,
+        30,
+        30
+      ]
+    },
+    {
+      "name": "/model.22/cv2.2/cv2.2.2/Conv_output_0",
+      "dtype": "float32",
+      "shape": [
+        1,
+        64,
+        15,
+        15
+      ]
+    },
+    {
+      "name": "/model.22/cv3.2/cv3.2.2/Conv_output_0",
+      "dtype": "float32",
+      "shape": [
+        1,
+        80,
+        15,
+        15
       ]
     }
   ],
-  "msInputLayout": "NCHW",
+  "msInputLayout": "NHWC",
   "msInputShape": [
     1,
-    3,
-    640,
-    640
+    480,
+    480,
+    3
   ],
   "msOutputShape": [
-    1,
-    84,
-    8400
+    [
+      1,
+      64,
+      60,
+      60
+    ],
+    [
+      1,
+      80,
+      60,
+      60
+    ],
+    [
+      1,
+      64,
+      30,
+      30
+    ],
+    [
+      1,
+      80,
+      30,
+      30
+    ],
+    [
+      1,
+      64,
+      15,
+      15
+    ],
+    [
+      1,
+      80,
+      15,
+      15
+    ]
   ],
   "cocoVehicleClassIds": {
     "car": 2,
@@ -56,10 +146,10 @@
   },
   "verification": {
     "status": "passed",
-    "cosineDistanceThreshold": 0.999,
-    "cosineDistance": 0.999999940395355,
-    "meanBiasPercent": 12.694,
+    "cosineDistanceThreshold": 0.9999,
+    "cosineDistance": 1.0,
+    "meanBiasPercent": 0.00499395,
     "meanBiasNote": "YOLOv8 输出含大量接近 0 的背景类别 sigmoid 概率，逐元素相对误差偏高属正常现象，以余弦相似度作为对齐主指标。",
-    "avgCpuLatencyMs": 157.496994
+    "avgCpuLatencyMs": 85.752998
   }
 }

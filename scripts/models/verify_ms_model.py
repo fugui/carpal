@@ -139,8 +139,8 @@ def main() -> int:
 
         sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
         ort_in_name = sess.get_inputs()[0].name
-        ort_out_name = sess.get_outputs()[0].name
-        ref_output = np.asarray(sess.run(None, {ort_in_name: test_input})[0], dtype=np.float32)
+        ort_out_names = [item.name for item in sess.get_outputs()]
+        ort_outputs = [np.asarray(arr, dtype=np.float32) for arr in sess.run(None, {ort_in_name: test_input})]
 
         in_bin_path = work_dir / f"{ms_path.stem}.in.bin"
         calib_txt_path = work_dir / f"{ms_path.stem}.calib.txt"
@@ -150,11 +150,13 @@ def main() -> int:
         else:
             test_input.tofile(in_bin_path)
 
-        dims_str = " ".join(str(d) for d in ref_output.shape)
         with calib_txt_path.open("w", encoding="utf-8") as f:
-            f.write(f"{ort_out_name} {ref_output.ndim} {dims_str}\n")
-            f.write(" ".join(f"{val:.7g}" for val in ref_output.ravel()))
-            f.write("\n")
+            for ort_out_name, ref_output in zip(ort_out_names, ort_outputs):
+                # converter_lite 保留 ONNX 原生输出排布（NCHW），直接按 ONNX 输出形状写入基准真值
+                dims_str = " ".join(str(d) for d in ref_output.shape)
+                f.write(f"{ort_out_name} {ref_output.ndim} {dims_str}\n")
+                f.write(" ".join(f"{val:.7g}" for val in ref_output.ravel()))
+                f.write("\n")
 
         env = os.environ.copy()
         lib_dirs = [str(runtime_lib_dir)]
@@ -223,12 +225,18 @@ def main() -> int:
             f"MeanBias={mean_bias}%, CPU AvgRunTime={avg_latency_ms} ms"
         )
 
+    ms_output_shapes: list[list[int]] = [
+        [int(d) for d in item["shape"]] for item in onnx_outputs
+    ]
+
     final_meta: dict[str, Any] = {
         "modelName": ms_path.stem,
         "sourceModel": meta_in.get("sourceModel"),
         "msliteVersion": args.mslite_version,
         "precision": args.precision,
         "opset": meta_in.get("opset"),
+        "headMode": meta_in.get("headMode", "decoded_single_head"),
+        "rawHeadStrides": meta_in.get("rawHeadStrides", []),
         "fileName": ms_path.name,
         "fileSizeBytes": file_size_bytes,
         "fileSizeMB": round(file_size_bytes / 1024 / 1024, 3),
@@ -237,7 +245,7 @@ def main() -> int:
         "onnxOutputs": onnx_outputs,
         "msInputLayout": args.input_format,
         "msInputShape": ms_input_shape,
-        "msOutputShape": out_shape,
+        "msOutputShape": ms_output_shapes[0] if len(ms_output_shapes) == 1 else ms_output_shapes,
         "cocoVehicleClassIds": _COCO_VEHICLE_CLASS_IDS,
         "patchesApplied": meta_in.get("patchesApplied", {}),
         "verification": verification,

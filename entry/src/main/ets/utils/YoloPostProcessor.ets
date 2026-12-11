@@ -25,6 +25,29 @@ export interface YoloOutputDiagnostics {
   reason: string;
 }
 
+/** YOLOv8/YOLO11 多尺度 Raw-Head 输出张量项 */
+export interface RawYoloHeadTensor {
+  data: Float32Array;
+  shape: number[];
+}
+
+interface ParsedRawHeadLayout {
+  data: Float32Array;
+  isNhwc: boolean;
+  gridH: number;
+  gridW: number;
+  channels: number;
+  anchors: number;
+}
+
+interface PairedRawHeadScale {
+  reg: ParsedRawHeadLayout;
+  cls: ParsedRawHeadLayout;
+  gridH: number;
+  gridW: number;
+  anchors: number;
+}
+
 /**
  * 将 IEEE-754 半精度浮点（FP16）字节缓冲解码为 Float32Array。
  */
@@ -502,4 +525,380 @@ function extractMatrixDimensions(outputShape: number[]): number[] | null {
 
 function getTargetClassIds(isJointModel: boolean): number[] {
   return isJointModel ? [0, 1] : [2, 3, 5, 7];
+}
+
+function sigmoid(x: number): number {
+  if (x >= 20) {
+    return 1.0;
+  }
+  if (x <= -20) {
+    return 0.0;
+  }
+  return 1.0 / (1.0 + Math.exp(-x));
+}
+
+function parseRawHeadLayout(head: RawYoloHeadTensor): ParsedRawHeadLayout | null {
+  const s = head.shape;
+  if (!s || s.length !== 4 || s[0] !== 1) {
+    return null;
+  }
+  const d1 = s[1];
+  const d2 = s[2];
+  const d3 = s[3];
+  if (d1 <= 0 || d2 <= 0 || d3 <= 0) {
+    return null;
+  }
+
+  // NHWC: [1, H, W, C]（一般 H, W <= 128 且通道 C=64 或 C=80/C=2）
+  // NCHW: [1, C, H, W]
+  let isNhwc = false;
+  if ((d3 === 64 || d3 === 80 || d3 === 2) && d1 !== 64 && d1 !== 80) {
+    isNhwc = true;
+  } else if ((d1 === 64 || d1 === 80 || d1 === 2) && d3 !== 64 && d3 !== 80) {
+    isNhwc = false;
+  } else {
+    isNhwc = d3 > d1;
+  }
+
+  const gridH = isNhwc ? d1 : d2;
+  const gridW = isNhwc ? d2 : d3;
+  const channels = isNhwc ? d3 : d1;
+  const anchors = gridH * gridW;
+  if (head.data.length < anchors * channels) {
+    return null;
+  }
+
+  return {
+    data: head.data,
+    isNhwc: isNhwc,
+    gridH: gridH,
+    gridW: gridW,
+    channels: channels,
+    anchors: anchors
+  };
+}
+
+function pairRawHeadScales(
+  heads: RawYoloHeadTensor[],
+  isJointModel: boolean
+): PairedRawHeadScale[] | null {
+  if (!heads || heads.length < 6) {
+    return null;
+  }
+
+  const regs: ParsedRawHeadLayout[] = [];
+  const clss: ParsedRawHeadLayout[] = [];
+  const expectedClsChannels = isJointModel ? 2 : 80;
+
+  for (let i = 0; i < heads.length; i++) {
+    const parsed = parseRawHeadLayout(heads[i]);
+    if (!parsed) {
+      return null;
+    }
+    if (parsed.channels === 64) {
+      regs.push(parsed);
+    } else if (parsed.channels === expectedClsChannels || parsed.channels >= 2) {
+      clss.push(parsed);
+    }
+  }
+
+  if (regs.length === 0 || regs.length !== clss.length) {
+    return null;
+  }
+
+  const paired: PairedRawHeadScale[] = [];
+  const usedCls: boolean[] = [];
+  for (let i = 0; i < clss.length; i++) {
+    usedCls.push(false);
+  }
+
+  for (let i = 0; i < regs.length; i++) {
+    const r = regs[i];
+    let matchedCls: ParsedRawHeadLayout | undefined = undefined;
+    for (let j = 0; j < clss.length; j++) {
+      if (!usedCls[j] && clss[j].gridH === r.gridH && clss[j].gridW === r.gridW) {
+        usedCls[j] = true;
+        matchedCls = clss[j];
+        break;
+      }
+    }
+    if (!matchedCls) {
+      return null;
+    }
+    paired.push({
+      reg: r,
+      cls: matchedCls,
+      gridH: r.gridH,
+      gridW: r.gridW,
+      anchors: r.anchors
+    });
+  }
+
+  return paired;
+}
+
+function readRawHeadValue(
+  layout: ParsedRawHeadLayout,
+  anchorIdx: number,
+  channelIdx: number
+): number {
+  if (layout.isNhwc) {
+    return layout.data[anchorIdx * layout.channels + channelIdx];
+  }
+  return layout.data[channelIdx * layout.anchors + anchorIdx];
+}
+
+function computeDflDistance(
+  reg: ParsedRawHeadLayout,
+  anchorIdx: number,
+  binOffset: number
+): number {
+  let maxVal = -Infinity;
+  for (let b = 0; b < 16; b++) {
+    const v = readRawHeadValue(reg, anchorIdx, binOffset + b);
+    if (v > maxVal) {
+      maxVal = v;
+    }
+  }
+  let sumExp = 0;
+  let weightedSum = 0;
+  for (let b = 0; b < 16; b++) {
+    const v = readRawHeadValue(reg, anchorIdx, binOffset + b);
+    const e = Math.exp(v - maxVal);
+    sumExp += e;
+    weightedSum += e * b;
+  }
+  if (sumExp <= 0) {
+    return 0;
+  }
+  return weightedSum / sumExp;
+}
+
+/**
+ * 检查 6 输出纯 CNN Raw-Head 张量健康度（原始 logit 未过 Sigmoid，通过最大绝对值判断是否全零退化）。
+ */
+export function analyzeYoloRawHeads(
+  heads: RawYoloHeadTensor[],
+  isJointModel: boolean = false
+): YoloOutputDiagnostics {
+  const scales = pairRawHeadScales(heads, isJointModel);
+  if (!scales) {
+    return {
+      valid: false,
+      isDegenerate: true,
+      maxAnyScore: 0,
+      maxVehicleScore: 0,
+      reason: 'RawHead张量形状不匹配'
+    };
+  }
+
+  const targetClasses = getTargetClassIds(isJointModel);
+  let maxAbsVal = 0;
+  let maxVehicleProb = 0;
+  let maxAnyProb = 0;
+
+  for (let s = 0; s < scales.length; s++) {
+    const scale = scales[s];
+    const cls = scale.cls;
+    const reg = scale.reg;
+    const anchors = scale.anchors;
+    const numClasses = cls.channels;
+
+    // 1. 全量扫描目标车辆/车牌类别通道 logit，准确统计最高概率并排查 NaN/Inf
+    for (let anchorIdx = 0; anchorIdx < anchors; anchorIdx++) {
+      for (let t = 0; t < targetClasses.length; t++) {
+        const clsId = targetClasses[t];
+        if (clsId >= numClasses) {
+          continue;
+        }
+        const logit = readRawHeadValue(cls, anchorIdx, clsId);
+        if (!Number.isFinite(logit)) {
+          return {
+            valid: true,
+            isDegenerate: true,
+            maxAnyScore: maxAnyProb,
+            maxVehicleScore: maxVehicleProb,
+            reason: 'RawHead包含NaN/Inf'
+          };
+        }
+        const absLogit = Math.abs(logit);
+        if (absLogit > maxAbsVal) {
+          maxAbsVal = absLogit;
+        }
+        const prob = sigmoid(logit);
+        if (prob > maxVehicleProb) {
+          maxVehicleProb = prob;
+        }
+        if (prob > maxAnyProb) {
+          maxAnyProb = prob;
+        }
+      }
+    }
+
+    // 2. 按步长抽样检查 reg/cls 张量是否全零退化或含 NaN/Inf
+    const strideStep = Math.max(1, Math.floor(anchors / 64));
+    for (let anchorIdx = 0; anchorIdx < anchors; anchorIdx += strideStep) {
+      for (let b = 0; b < 64; b += 8) {
+        const rv = readRawHeadValue(reg, anchorIdx, b);
+        if (!Number.isFinite(rv)) {
+          return {
+            valid: true,
+            isDegenerate: true,
+            maxAnyScore: maxAnyProb,
+            maxVehicleScore: maxVehicleProb,
+            reason: 'RawHead回归包含NaN/Inf'
+          };
+        }
+        const absR = Math.abs(rv);
+        if (absR > maxAbsVal) {
+          maxAbsVal = absR;
+        }
+      }
+    }
+  }
+
+  if (maxAbsVal <= 1e-6) {
+    return {
+      valid: true,
+      isDegenerate: true,
+      maxAnyScore: 0,
+      maxVehicleScore: 0,
+      reason: '输出全零或退化'
+    };
+  }
+
+  return {
+    valid: true,
+    isDegenerate: false,
+    maxAnyScore: maxAnyProb,
+    maxVehicleScore: maxVehicleProb,
+    reason: 'ok'
+  };
+}
+
+/**
+ * 在 ArkTS 侧对纯 CNN 6 输出 Raw-Head 执行超轻量 DFL + 阈值剪枝解码（99.7% 背景格子不执行 Math.exp）。
+ */
+export function decodeYoloRawHeads(
+  heads: RawYoloHeadTensor[],
+  transform: LetterboxTransform,
+  options?: YoloDecodeOptions
+): DetectionResult[] {
+  const confThreshold = options?.confThreshold ?? 0.28;
+  const iouThreshold = options?.iouThreshold ?? 0.45;
+  const minVehicleWidthPx = options?.minVehicleWidthPx ?? 48;
+  const minPlateHeightPx = options?.minPlateHeightPx ?? 16;
+  const maxDetections = options?.maxDetections ?? 20;
+  const isJointModel = options?.isJointModel ?? false;
+
+  const scales = pairRawHeadScales(heads, isJointModel);
+  if (!scales) {
+    return [];
+  }
+
+  const safeConf = Math.min(0.999, Math.max(0.001, confThreshold));
+  const logitThreshold = Math.log(safeConf / (1.0 - safeConf));
+  const targetClasses = getTargetClassIds(isJointModel);
+  const rawCandidates: DetectionResult[] = [];
+
+  for (let s = 0; s < scales.length; s++) {
+    const scale = scales[s];
+    const reg = scale.reg;
+    const cls = scale.cls;
+    const gridH = scale.gridH;
+    const gridW = scale.gridW;
+    const strideX = transform.inputWidth / Math.max(1, gridW);
+    const strideY = transform.inputHeight / Math.max(1, gridH);
+    const numClasses = cls.channels;
+
+    for (let gy = 0; gy < gridH; gy++) {
+      const rowOffset = gy * gridW;
+      for (let gx = 0; gx < gridW; gx++) {
+        const anchorIdx = rowOffset + gx;
+        let bestClass = -1;
+        let bestLogit = logitThreshold;
+
+        for (let t = 0; t < targetClasses.length; t++) {
+          const clsId = targetClasses[t];
+          if (clsId >= numClasses) {
+            continue;
+          }
+          const logit = readRawHeadValue(cls, anchorIdx, clsId);
+          if (logit >= bestLogit) {
+            bestLogit = logit;
+            bestClass = clsId;
+          }
+        }
+
+        if (bestClass < 0) {
+          continue;
+        }
+
+        const category = mapClassIdToVehicleCategory(bestClass, isJointModel);
+        if (category === null) {
+          continue;
+        }
+
+        const dl = computeDflDistance(reg, anchorIdx, 0);
+        const dt = computeDflDistance(reg, anchorIdx, 16);
+        const dr = computeDflDistance(reg, anchorIdx, 32);
+        const db = computeDflDistance(reg, anchorIdx, 48);
+
+        const cxGrid = gx + 0.5;
+        const cyGrid = gy + 0.5;
+        const inputLeft = (cxGrid - dl) * strideX;
+        const inputTop = (cyGrid - dt) * strideY;
+        const inputRight = (cxGrid + dr) * strideX;
+        const inputBottom = (cyGrid + db) * strideY;
+
+        if (inputRight <= inputLeft || inputBottom <= inputTop) {
+          continue;
+        }
+
+        const srcLeft = (inputLeft - transform.padX) / transform.scale;
+        const srcTop = (inputTop - transform.padY) / transform.scale;
+        const srcRight = (inputRight - transform.padX) / transform.scale;
+        const srcBottom = (inputBottom - transform.padY) / transform.scale;
+
+        const clampedBox = clampBoundingBox(
+          {
+            left: srcLeft,
+            top: srcTop,
+            right: srcRight,
+            bottom: srcBottom
+          },
+          transform.srcWidth,
+          transform.srcHeight
+        );
+
+        const outWidth = clampedBox.right - clampedBox.left;
+        const outHeight = clampedBox.bottom - clampedBox.top;
+
+        if (category === VehicleCategory.LICENSE_PLATE) {
+          if (outHeight < minPlateHeightPx || outWidth < 24) {
+            continue;
+          }
+        } else if (outWidth < minVehicleWidthPx || outHeight < 32) {
+          continue;
+        }
+
+        rawCandidates.push({
+          trackId: 0,
+          category: category,
+          confidence: sigmoid(bestLogit),
+          boundingBox: clampedBox,
+          rawOcrTexts: []
+        });
+      }
+    }
+  }
+
+  const nmsResults = applyClassWiseNms(rawCandidates, iouThreshold);
+  const limitedResults =
+    nmsResults.length > maxDetections ? nmsResults.slice(0, maxDetections) : nmsResults;
+
+  for (let i = 0; i < limitedResults.length; i++) {
+    limitedResults[i].trackId = i + 1;
+  }
+  return limitedResults;
 }

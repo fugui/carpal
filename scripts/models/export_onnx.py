@@ -181,6 +181,176 @@ def patch_onnx_for_mslite(model: onnx.ModelProto) -> tuple[onnx.ModelProto, dict
     return patched, stats
 
 
+def _extract_raw_head_specs(
+    model: onnx.ModelProto,
+    imgsz: int,
+    feed_input: dict[str, np.ndarray],
+) -> list[dict[str, Any]]:
+    """定位 YOLOv8/YOLO11 Detect 头前 3 个尺度的 box(64通道) 与 cls(nc通道) 纯 Conv 输出。"""
+    graph = model.graph
+    conv_nodes = [
+        node
+        for node in graph.node
+        if node.op_type == "Conv" and len(node.output) == 1
+    ]
+
+    # 对候选 Conv 节点（通常位于 Detect 头 cv2/cv3 分支末端）执行一次探测推理以读取准确输出形状
+    probe_model = copy.deepcopy(model)
+    del probe_model.graph.output[:]
+    for node in conv_nodes:
+        probe_model.graph.output.append(onnx.helper.make_tensor_value_info(node.output[0], TensorProto.FLOAT, None))
+
+    sess_probe = ort.InferenceSession(probe_model.SerializeToString(), providers=["CPUExecutionProvider"])
+    probe_outs = sess_probe.run(None, feed_input)
+
+    # 寻找空间网格为 imgsz/8, imgsz/16, imgsz/32 且分别满足 reg(C=64) 与 cls(C!=64, C>=2) 的末端 Conv
+    expected_grids = {imgsz // 8: 8, imgsz // 16: 16, imgsz // 32: 32}
+    reg_by_stride: dict[int, tuple[str, list[int]]] = {}
+    cls_by_stride: dict[int, tuple[str, list[int]]] = {}
+
+    for node, arr in zip(conv_nodes, probe_outs):
+        shape = [int(d) for d in arr.shape]
+        if len(shape) != 4 or shape[0] != 1:
+            continue
+        channels, gh, gw = shape[1], shape[2], shape[3]
+        if gh != gw or gh not in expected_grids:
+            continue
+        stride = expected_grids[gh]
+        node_name_lower = node.name.lower()
+        out_name = node.output[0]
+        if channels == 64 and ("cv2" in node_name_lower or "dfl" in node_name_lower or "reg" in node_name_lower or stride not in reg_by_stride):
+            reg_by_stride[stride] = (out_name, shape)
+        elif channels != 64 and channels >= 2 and ("cv3" in node_name_lower or "cls" in node_name_lower or channels in (80, 2)):
+            cls_by_stride[stride] = (out_name, shape)
+
+    if len(reg_by_stride) != 3 or len(cls_by_stride) != 3:
+        raise RuntimeError(
+            f"未能定位完整的 3 尺度 6 头 Raw 输出：reg={list(reg_by_stride.keys())}, cls={list(cls_by_stride.keys())}"
+        )
+
+    specs: list[dict[str, Any]] = []
+    for stride in (8, 16, 32):
+        reg_name, reg_shape = reg_by_stride[stride]
+        cls_name, cls_shape = cls_by_stride[stride]
+        specs.append({"role": "reg", "stride": stride, "name": reg_name, "shape": reg_shape})
+        specs.append({"role": "cls", "stride": stride, "name": cls_name, "shape": cls_shape})
+    return specs
+
+
+def _prune_graph_to_outputs(
+    model: onnx.ModelProto,
+    specs: list[dict[str, Any]],
+) -> onnx.ModelProto:
+    """将 ONNX 图输出改写为指定的 6 个纯 Conv 张量并裁剪所有死节点（Softmax/DFL/Reshape/Transpose）。"""
+    pruned = copy.deepcopy(model)
+    graph = pruned.graph
+
+    target_outputs: list[str] = [str(s["name"]) for s in specs]
+    output_by_tensor: dict[str, onnx.NodeProto] = {}
+    for node in graph.node:
+        for out_name in node.output:
+            output_by_tensor[out_name] = node
+
+    needed_tensors: set[str] = set(target_outputs)
+    needed_nodes: set[int] = set()
+    queue = list(target_outputs)
+    while queue:
+        tensor_name = queue.pop()
+        producer = output_by_tensor.get(tensor_name)
+        if producer is None:
+            continue
+        node_id = id(producer)
+        if node_id in needed_nodes:
+            continue
+        needed_nodes.add(node_id)
+        for inp_name in producer.input:
+            if inp_name and inp_name not in needed_tensors:
+                needed_tensors.add(inp_name)
+                queue.append(inp_name)
+
+    kept_nodes = [node for node in graph.node if id(node) in needed_nodes]
+    del graph.node[:]
+    graph.node.extend(kept_nodes)
+
+    kept_inits = [init for init in graph.initializer if init.name in needed_tensors]
+    del graph.initializer[:]
+    graph.initializer.extend(kept_inits)
+
+    del graph.output[:]
+    for spec in specs:
+        graph.output.append(
+            helper.make_tensor_value_info(str(spec["name"]), TensorProto.FLOAT, list(spec["shape"]))
+        )
+
+    kept_vi = [vi for vi in graph.value_info if vi.name in needed_tensors]
+    del graph.value_info[:]
+    graph.value_info.extend(kept_vi)
+    return pruned
+
+
+def _decode_raw_heads_reference(raw_outputs: list[np.ndarray], specs: list[dict[str, Any]]) -> np.ndarray:
+    """用标准 DFL(16 bin) + Sigmoid 将 6 个 Raw Head 解码为与原 YOLOv8 一致的 [1, 4+nc, N] 张量。"""
+    bins = np.arange(16, dtype=np.float32).reshape(1, 16, 1)
+    decoded_scales: list[np.ndarray] = []
+
+    for idx in range(0, len(specs), 2):
+        reg = np.asarray(raw_outputs[idx], dtype=np.float32)  # [1, 64, H, W]
+        cls = np.asarray(raw_outputs[idx + 1], dtype=np.float32)  # [1, nc, H, W]
+        stride = float(specs[idx]["stride"])
+        _, _, gh, gw = reg.shape
+        n_anchors = gh * gw
+
+        reg_flat = reg.reshape(4, 16, n_anchors)
+        reg_max = np.max(reg_flat, axis=1, keepdims=True)
+        reg_exp = np.exp(reg_flat - reg_max)
+        reg_prob = reg_exp / np.sum(reg_exp, axis=1, keepdims=True)
+        ltrb = np.sum(reg_prob * bins, axis=1)  # [4, N]
+
+        gy, gx = np.meshgrid(np.arange(gh, dtype=np.float32), np.arange(gw, dtype=np.float32), indexing="ij")
+        cx_grid = (gx.reshape(-1) + 0.5)
+        cy_grid = (gy.reshape(-1) + 0.5)
+
+        x1 = (cx_grid - ltrb[0]) * stride
+        y1 = (cy_grid - ltrb[1]) * stride
+        x2 = (cx_grid + ltrb[2]) * stride
+        y2 = (cy_grid + ltrb[3]) * stride
+
+        cx = (x1 + x2) * 0.5
+        cy = (y1 + y2) * 0.5
+        bw = x2 - x1
+        bh = y2 - y1
+        boxes = np.stack([cx, cy, bw, bh], axis=0)
+
+        cls_flat = cls.reshape(-1, n_anchors)
+        cls_prob = 1.0 / (1.0 + np.exp(-np.clip(cls_flat, -60.0, 60.0)))
+        decoded_scales.append(np.concatenate([boxes, cls_prob], axis=0))
+
+    merged = np.concatenate(decoded_scales, axis=1)
+    return merged[np.newaxis, :, :]
+
+
+def verify_raw_heads_equivalence(
+    orig_bytes: bytes,
+    raw_bytes: bytes,
+    inputs: list[dict[str, Any]],
+    specs: list[dict[str, Any]],
+) -> float:
+    """验证裁剪 6 输出 Raw-Head 后经参考解码器还原的结果与原 YOLOv8 ONNX 输出完全一致。"""
+    rng = np.random.default_rng(42)
+    feed: dict[str, np.ndarray] = {}
+    for inp in inputs:
+        shape = [int(d) for d in inp["shape"]]
+        feed[inp["name"]] = rng.random(shape, dtype=np.float32)
+
+    sess_orig = ort.InferenceSession(orig_bytes, providers=["CPUExecutionProvider"])
+    sess_raw = ort.InferenceSession(raw_bytes, providers=["CPUExecutionProvider"])
+
+    orig_out = np.asarray(sess_orig.run(None, feed)[0], dtype=np.float32)
+    raw_outs = sess_raw.run(None, feed)
+    decoded_out = _decode_raw_heads_reference(raw_outs, specs)
+    return float(np.max(np.abs(orig_out - decoded_out)))
+
+
 def verify_onnx_equivalence(
     orig_bytes: bytes,
     patched_bytes: bytes,
@@ -242,6 +412,11 @@ def parse_args() -> argparse.Namespace:
         "--meta-out",
         required=True,
         help="输出的 ONNX 阶段元信息 JSON 路径",
+    )
+    parser.add_argument(
+        "--raw-head",
+        action="store_true",
+        help="裁剪末尾 DFL/Reshape/Softmax/Transpose 后处理头，仅导出 3 尺度 6 个纯 Conv 输出供 NPU 加速",
     )
     return parser.parse_args()
 
@@ -318,11 +493,38 @@ def main() -> int:
 
     # 应用 MindSpore Lite 2.2.x 兼容修补并做等效性校验
     patched_model, patch_stats = patch_onnx_for_mslite(orig_model)
+    head_mode = "decoded_single_head"
+    raw_head_strides: list[int] = []
+
+    if args.raw_head:
+        rng = np.random.default_rng(42)
+        probe_feed: dict[str, np.ndarray] = {
+            inp["name"]: rng.random([int(d) for d in inp["shape"]], dtype=np.float32)
+            for inp in orig_inputs
+        }
+        raw_specs = _extract_raw_head_specs(patched_model, args.imgsz, probe_feed)
+        patched_model = _prune_graph_to_outputs(patched_model, raw_specs)
+        head_mode = "raw_6_heads"
+        raw_head_strides = [8, 16, 32]
+
+        pruned_ops = {node.op_type for node in patched_model.graph.node}
+        forbidden_ops = {"Softmax", "ReduceSum", "Reshape", "Transpose", "NonMaxSuppression"}
+        hit_forbidden = sorted(pruned_ops & forbidden_ops)
+        if hit_forbidden:
+            print(
+                f"[错误] --raw-head 裁剪后仍包含高风险算子: {hit_forbidden}",
+                file=sys.stderr,
+            )
+            return 1
+
     onnx.checker.check_model(patched_model)
 
     orig_bytes = orig_model.SerializeToString()
     patched_bytes = patched_model.SerializeToString()
-    max_abs_diff = verify_onnx_equivalence(orig_bytes, patched_bytes, orig_inputs)
+    if args.raw_head:
+        max_abs_diff = verify_raw_heads_equivalence(orig_bytes, patched_bytes, orig_inputs, raw_specs)
+    else:
+        max_abs_diff = verify_onnx_equivalence(orig_bytes, patched_bytes, orig_inputs)
 
     if max_abs_diff >= _EQUIV_DIFF_THRESHOLD:
         print(
@@ -353,6 +555,8 @@ def main() -> int:
         "sourceModel": source_model_label,
         "imgsz": args.imgsz,
         "opset": _get_main_opset(patched_model),
+        "headMode": head_mode,
+        "rawHeadStrides": raw_head_strides,
         "onnxPath": str(output_onnx),
         "onnxFileSizeBytes": output_onnx.stat().st_size,
         "onnxInputs": inputs,

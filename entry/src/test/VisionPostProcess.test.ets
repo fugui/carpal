@@ -11,12 +11,15 @@ import {
 } from '../main/ets/utils/VisionGeometry';
 import {
   analyzeYoloOutput,
+  analyzeYoloRawHeads,
   applyClassWiseNms,
   decodeFloat16ToFloat32,
   decodeYoloOutput,
   decodeYoloOutputBuffer,
+  decodeYoloRawHeads,
   encodeFloat32ToFloat16,
-  mapClassIdToVehicleCategory
+  mapClassIdToVehicleCategory,
+  RawYoloHeadTensor
 } from '../main/ets/utils/YoloPostProcessor';
 
 export default function visionPostProcessTest(): void {
@@ -364,6 +367,91 @@ export default function visionPostProcessTest(): void {
       expect(Math.abs(decoded[3] + 1.5) < 0.0001).assertTrue();
       expect(Math.abs(decoded[4] - 114.0 / 255.0) < 0.001).assertTrue();
       expect(Math.abs(decoded[5] - 0.0001) < 0.0001).assertTrue();
+    });
+
+    it('decode_yolo_raw_heads_supports_nhwc_and_nchw_and_detects_degeneration', 0, () => {
+      const transform = computeLetterboxTransform(1280, 720, 480, 480);
+
+      // 构造 3 尺度 6 头 NHWC [1, H, W, C]（strides = 8, 16, 32 -> grids 60, 30, 15）
+      const nhwcHeads: RawYoloHeadTensor[] = [
+        { data: new Float32Array(60 * 60 * 64), shape: [1, 60, 60, 64] },
+        { data: new Float32Array(60 * 60 * 80).fill(-8.0), shape: [1, 60, 60, 80] },
+        { data: new Float32Array(30 * 30 * 64), shape: [1, 30, 30, 64] },
+        { data: new Float32Array(30 * 30 * 80).fill(-8.0), shape: [1, 30, 30, 80] },
+        { data: new Float32Array(15 * 15 * 64), shape: [1, 15, 15, 64] },
+        { data: new Float32Array(15 * 15 * 80).fill(-8.0), shape: [1, 15, 15, 80] }
+      ];
+
+      // 在 stride=32 (grid=15) 的 (gy=7, gx=7) 放置一辆 car (class 2)，logit=2.0 -> prob~0.88
+      const anchor = 7 * 15 + 7;
+      nhwcHeads[5].data[anchor * 80 + 2] = 2.0;
+      // DFL bin 5 置高分使 l=t=r=b≈5 grid（即半宽 160px -> 在 1280x720 原图约 853x853 裁剪为 853x720）
+      nhwcHeads[4].data[anchor * 64 + 0 + 5] = 10.0;
+      nhwcHeads[4].data[anchor * 64 + 16 + 3] = 10.0;
+      nhwcHeads[4].data[anchor * 64 + 32 + 5] = 10.0;
+      nhwcHeads[4].data[anchor * 64 + 48 + 3] = 10.0;
+
+      // 在 stride=16 (grid=30) 放置一个 person (class 0)，高置信度但应被类别过滤忽略
+      const personAnchor = 15 * 30 + 15;
+      nhwcHeads[3].data[personAnchor * 80 + 0] = 5.0;
+
+      const nhwcDiag = analyzeYoloRawHeads(nhwcHeads, false);
+      expect(nhwcDiag.valid).assertTrue();
+      expect(nhwcDiag.isDegenerate).assertFalse();
+      expect(nhwcDiag.maxVehicleScore > 0.85).assertTrue();
+
+      const nhwcRes = decodeYoloRawHeads(nhwcHeads, transform, {
+        confThreshold: 0.28,
+        iouThreshold: 0.45,
+        minVehicleWidthPx: 48,
+        maxDetections: 20,
+        isJointModel: false
+      });
+      expect(nhwcRes.length).assertEqual(1);
+      expect(nhwcRes[0].category).assertEqual(VehicleCategory.CAR);
+      expect(nhwcRes[0].confidence > 0.85).assertTrue();
+      expect(nhwcRes[0].boundingBox.right - nhwcRes[0].boundingBox.left > 400).assertTrue();
+
+      // 构造 NCHW [1, C, H, W] 6 头并验证同位置解码一致
+      const nchwHeads: RawYoloHeadTensor[] = [
+        { data: new Float32Array(60 * 60 * 64), shape: [1, 64, 60, 60] },
+        { data: new Float32Array(60 * 60 * 80).fill(-8.0), shape: [1, 80, 60, 60] },
+        { data: new Float32Array(30 * 30 * 64), shape: [1, 64, 30, 30] },
+        { data: new Float32Array(30 * 30 * 80).fill(-8.0), shape: [1, 80, 30, 30] },
+        { data: new Float32Array(15 * 15 * 64), shape: [1, 64, 15, 15] },
+        { data: new Float32Array(15 * 15 * 80).fill(-8.0), shape: [1, 80, 15, 15] }
+      ];
+      const anchors15 = 15 * 15;
+      nchwHeads[5].data[2 * anchors15 + anchor] = 2.0;
+      nchwHeads[4].data[(0 + 5) * anchors15 + anchor] = 10.0;
+      nchwHeads[4].data[(16 + 3) * anchors15 + anchor] = 10.0;
+      nchwHeads[4].data[(32 + 5) * anchors15 + anchor] = 10.0;
+      nchwHeads[4].data[(48 + 3) * anchors15 + anchor] = 10.0;
+
+      const nchwRes = decodeYoloRawHeads(nchwHeads, transform, {
+        confThreshold: 0.28,
+        iouThreshold: 0.45,
+        minVehicleWidthPx: 48,
+        maxDetections: 20,
+        isJointModel: false
+      });
+      expect(nchwRes.length).assertEqual(1);
+      expect(Math.abs(nchwRes[0].boundingBox.left - nhwcRes[0].boundingBox.left) < 1).assertTrue();
+
+      // 全零张量应识别为退化
+      const allZeroHeads: RawYoloHeadTensor[] = [
+        { data: new Float32Array(60 * 60 * 64), shape: [1, 60, 60, 64] },
+        { data: new Float32Array(60 * 60 * 80), shape: [1, 60, 60, 80] },
+        { data: new Float32Array(30 * 30 * 64), shape: [1, 30, 30, 64] },
+        { data: new Float32Array(30 * 30 * 80), shape: [1, 30, 30, 80] },
+        { data: new Float32Array(15 * 15 * 64), shape: [1, 15, 15, 64] },
+        { data: new Float32Array(15 * 15 * 80), shape: [1, 15, 15, 80] }
+      ];
+      expect(analyzeYoloRawHeads(allZeroHeads, false).isDegenerate).assertTrue();
+
+      // 含 NaN 应识别为退化
+      allZeroHeads[5].data[0] = Number.NaN;
+      expect(analyzeYoloRawHeads(allZeroHeads, false).isDegenerate).assertTrue();
     });
   });
 }
