@@ -18,21 +18,33 @@
 
 ### 2.1 M1/M2 通用车辆检测模型（`yolov8n` / `yolo11n`）
 
-1. **导出静态输入尺寸 ONNX**（固定 `640×640`，`simplify=True`，确保不包含内置 NMS 后处理）：
+1. **推荐：使用仓库内置一键导出/转换/校验脚本**（自动在 `$HOME/.cache/carpal-model-tools` 准备 `uv`、Python 3.11 导出环境与 MindSpore Lite `2.2.14` 工具链，不污染仓库目录与系统 Python）：
+   ```bash
+   # 默认导出 yolov8n（FP16、640x640、NCHW），自动对齐校验并生成到 entry/src/main/resources/rawfile/models/
+   ./scripts/models/export_yolov8_ms.sh
+
+   # 自定义源权重或输入尺寸示例
+   ./scripts/models/export_yolov8_ms.sh --model /path/to/custom.pt --output-name vehicle_plate --imgsz 640 --precision fp16
+   ```
+   - **自动 ONNX 兼容修补**：脚本内 [export_onnx.py](../../scripts/models/export_onnx.py) 会自动执行两项 100% 数学等价修补，避免 MindSpore Lite 2.2.x `converter_lite` 解析失败，并通过 `onnxruntime` 校验修补前后误差 `< 1e-3`：
+     1. 剥离 SPPF `MaxPool` 上值为默认 `[1, 1]` 的 `dilations` 属性；
+     2. 将 DFL 头中 `1x1` 无 bias 常量权重 `Conv` 替换为等价的 `Mul + ReduceSum`，规避 `InferShapeByNNACL` 格式传播异常。
+   - **产物说明**：默认输出至 `entry/src/main/resources/rawfile/models/yolov8n.ms`（FP16 约 `6.2 MB`，被 `.gitignore` 忽略）及随附元信息 `yolov8n.meta.json`（记录 SHA-256、输入排布 `NCHW`、`[1, 3, 640, 640]` / `[1, 84, 8400]` 张量规格与 `benchmark` 余弦相似度校验结果）。
+   - **常用参数**：`--model`（名称 / `.pt` / `.onnx`）、`--output-name`、`--imgsz`、`--opset`、`--precision <fp16|fp32>`、`--input-format <NCHW|NHWC>`、`--mslite-version`、`--skip-verify`（详见 `--help`）。
+
+2. **手动分步命令参考**（导出静态输入 `640×640`、无内置 NMS 的 ONNX 后转换）：
    ```bash
    yolo export model=yolov8n.pt format=onnx imgsz=640 simplify=True opset=12
-   ```
-   > 若改用 `yolo11n`，真机须核验 NNRt 子图切分命中率；如因 `C2PSA` 注意力模块出现算子不支持而回退 CPU，优先切回纯 CNN 结构的 `yolov8n`。
-2. **使用 MindSpore Lite `converter_lite` 转换为 FP16 `.ms`**：
-   ```bash
    converter_lite \
      --fmk=ONNX \
      --modelFile=yolov8n.onnx \
      --outputFile=yolov8n \
      --inputShape="images:1,3,640,640" \
+     --inputDataFormat=NCHW \
+     --saveType=MINDIR_LITE \
      --fp16=on
    ```
-   > 优先保持 **FP16**（约 5~6 MB），避免激进 INT8 PTQ 量化引起远景小框抖动或漏检；仅在确认精度无损后再考虑校准量化。
+   > 若改用 `yolo11n`，真机须核验 NNRt 子图切分命中率；如因 `C2PSA` 注意力模块出现算子不支持而回退 CPU，优先切回纯 CNN 结构的 `yolov8n`。优先保持 **FP16**（约 5~7 MB），避免激进 INT8 PTQ 量化引起远景小框抖动或漏检。
 
 ### 2.2 M3 车牌专项识别模型（CRNN / LPRNet，~1~2 MB）
 

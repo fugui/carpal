@@ -1,0 +1,65 @@
+{
+  "modelName": "yolov8n",
+  "sourceModel": "yolov8n.pt",
+  "msliteVersion": "2.2.14",
+  "precision": "fp16",
+  "opset": 12,
+  "fileName": "yolov8n.ms",
+  "fileSizeBytes": 6444928,
+  "fileSizeMB": 6.146,
+  "sha256": "a10f1fe20a63e6d7bb2c451e9bdd4a00f356af3d3a1f523368a5bd3e81650343",
+  "onnxInputs": [
+    {
+      "name": "images",
+      "dtype": "float32",
+      "shape": [
+        1,
+        3,
+        640,
+        640
+      ]
+    }
+  ],
+  "onnxOutputs": [
+    {
+      "name": "output0",
+      "dtype": "float32",
+      "shape": [
+        1,
+        84,
+        8400
+      ]
+    }
+  ],
+  "msInputLayout": "NCHW",
+  "msInputShape": [
+    1,
+    3,
+    640,
+    640
+  ],
+  "msOutputShape": [
+    1,
+    84,
+    8400
+  ],
+  "cocoVehicleClassIds": {
+    "car": 2,
+    "motorcycle": 3,
+    "bus": 5,
+    "truck": 7
+  },
+  "patchesApplied": {
+    "strippedPoolDilationsCount": 3,
+    "replacedDflConvCount": 1,
+    "equivalenceMaxAbsDiff": 0.0001220703125
+  },
+  "verification": {
+    "status": "passed",
+    "cosineDistanceThreshold": 0.999,
+    "cosineDistance": 0.999999940395355,
+    "meanBiasPercent": 12.694,
+    "meanBiasNote": "YOLOv8 输出含大量接近 0 的背景类别 sigmoid 概率，逐元素相对误差偏高属正常现象，以余弦相似度作为对齐主指标。",
+    "avgCpuLatencyMs": 157.496994
+  }
+}
