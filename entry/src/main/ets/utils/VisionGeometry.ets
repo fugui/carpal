@@ -246,45 +246,64 @@ export function preprocessPixelsToYoloInput(
   const startY = Math.max(0, Math.floor(transform.padY));
   const endX = Math.min(transform.inputWidth, startX + resizedW);
   const endY = Math.min(transform.inputHeight, startY + resizedH);
+  const loopW = endX - startX;
+  if (loopW <= 0 || endY <= startY) {
+    return {
+      data: tensorData,
+      transform: transform
+    };
+  }
 
   const invScale = 1.0 / transform.scale;
+  const inv255 = 1.0 / 255.0;
   const rOffset = isBgra ? 2 : 0;
   const gOffset = 1;
   const bOffset = isBgra ? 0 : 2;
   const maxSrcIdx = pixels.length - 4;
+  const maxSrcX = transform.srcWidth - 1;
+  const maxSrcY = transform.srcHeight - 1;
 
-  for (let dstY = startY; dstY < endY; dstY++) {
-    const srcY = Math.min(
-      transform.srcHeight - 1,
-      Math.max(0, Math.floor((dstY - transform.padY) * invScale))
-    );
-    const srcRowBase = srcY * transform.srcWidth;
-    const dstRowBase = dstY * transform.inputWidth;
+  // 预计算水平采样字节偏移，避免内层循环重复坐标反算
+  const srcXByteOffsets = new Int32Array(loopW);
+  for (let i = 0; i < loopW; i++) {
+    const dstX = startX + i;
+    const srcX = Math.min(maxSrcX, Math.max(0, Math.floor((dstX - transform.padX) * invScale)));
+    srcXByteOffsets[i] = srcX * 4;
+  }
 
-    for (let dstX = startX; dstX < endX; dstX++) {
-      const srcX = Math.min(
-        transform.srcWidth - 1,
-        Math.max(0, Math.floor((dstX - transform.padX) * invScale))
-      );
-      const srcPixelOffset = (srcRowBase + srcX) * 4;
-      if (srcPixelOffset < 0 || srcPixelOffset > maxSrcIdx) {
-        continue;
+  const srcRowBytes = transform.srcWidth * 4;
+  const plane2Offset = planeSize * 2;
+
+  if (isNhwc) {
+    for (let dstY = startY; dstY < endY; dstY++) {
+      const srcY = Math.min(maxSrcY, Math.max(0, Math.floor((dstY - transform.padY) * invScale)));
+      const srcRowByteBase = srcY * srcRowBytes;
+      let nhwcIdx = (dstY * transform.inputWidth + startX) * 3;
+
+      for (let i = 0; i < loopW; i++) {
+        const srcPixelOffset = srcRowByteBase + srcXByteOffsets[i];
+        if (srcPixelOffset >= 0 && srcPixelOffset <= maxSrcIdx) {
+          tensorData[nhwcIdx] = pixels[srcPixelOffset + rOffset] * inv255;
+          tensorData[nhwcIdx + 1] = pixels[srcPixelOffset + gOffset] * inv255;
+          tensorData[nhwcIdx + 2] = pixels[srcPixelOffset + bOffset] * inv255;
+        }
+        nhwcIdx += 3;
       }
+    }
+  } else {
+    for (let dstY = startY; dstY < endY; dstY++) {
+      const srcY = Math.min(maxSrcY, Math.max(0, Math.floor((dstY - transform.padY) * invScale)));
+      const srcRowByteBase = srcY * srcRowBytes;
+      let dstPixelIdx = dstY * transform.inputWidth + startX;
 
-      const r = pixels[srcPixelOffset + rOffset] / 255.0;
-      const g = pixels[srcPixelOffset + gOffset] / 255.0;
-      const b = pixels[srcPixelOffset + bOffset] / 255.0;
-      const dstPixelIdx = dstRowBase + dstX;
-
-      if (isNhwc) {
-        const nhwcBase = dstPixelIdx * 3;
-        tensorData[nhwcBase] = r;
-        tensorData[nhwcBase + 1] = g;
-        tensorData[nhwcBase + 2] = b;
-      } else {
-        tensorData[dstPixelIdx] = r;
-        tensorData[planeSize + dstPixelIdx] = g;
-        tensorData[planeSize * 2 + dstPixelIdx] = b;
+      for (let i = 0; i < loopW; i++) {
+        const srcPixelOffset = srcRowByteBase + srcXByteOffsets[i];
+        if (srcPixelOffset >= 0 && srcPixelOffset <= maxSrcIdx) {
+          tensorData[dstPixelIdx] = pixels[srcPixelOffset + rOffset] * inv255;
+          tensorData[planeSize + dstPixelIdx] = pixels[srcPixelOffset + gOffset] * inv255;
+          tensorData[plane2Offset + dstPixelIdx] = pixels[srcPixelOffset + bOffset] * inv255;
+        }
+        dstPixelIdx += 1;
       }
     }
   }

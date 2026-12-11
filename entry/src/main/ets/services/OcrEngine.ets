@@ -17,12 +17,19 @@ import { IOcrEngine } from './ServiceContracts';
 const DOMAIN = 0x0001;
 const TAG = 'CarPalOcrEngine';
 const MIN_CROP_SIZE_PX = 24;
+const MIN_OCR_SIDE_PX = 160;
+const MAX_OCR_SIDE_PX = 1280;
 
 /**
  * 端侧离线 OCR 与结构化车辆信息提取引擎（M1 基于 CoreVisionKit）。
  */
 export class OcrEngine implements IOcrEngine {
   private initialized: boolean = false;
+  private lastError: string = '';
+
+  getLastError(): string {
+    return this.lastError;
+  }
 
   async init(): Promise<void> {
     if (this.initialized) {
@@ -31,9 +38,11 @@ export class OcrEngine implements IOcrEngine {
     try {
       await textRecognition.init();
       this.initialized = true;
+      this.lastError = '';
       hilog.info(DOMAIN, TAG, 'CoreVisionKit OCR 引擎初始化成功');
     } catch (error) {
       const err = error as BusinessError;
+      this.lastError = `init(${err.code}):${err.message}`;
       throw new CarPalError(
         CarPalErrorCode.ERR_OCR_UNAVAILABLE,
         `CoreVisionKit OCR 初始化失败 (${err.code}): ${err.message}`
@@ -55,6 +64,7 @@ export class OcrEngine implements IOcrEngine {
 
     try {
       const result = await textRecognition.recognizeText(visionInfo, config);
+      this.lastError = '';
       const rawValue = result?.value ?? '';
       if (!rawValue || rawValue.trim().length === 0) {
         return [];
@@ -70,6 +80,7 @@ export class OcrEngine implements IOcrEngine {
       return cleanedLines;
     } catch (error) {
       const err = error as BusinessError;
+      this.lastError = `ocr(${err.code}):${err.message}`;
       hilog.warn(DOMAIN, TAG, 'OCR 识别失败 code=%{public}d msg=%{public}s', err.code, err.message);
       return [];
     }
@@ -150,14 +161,31 @@ export class OcrEngine implements IOcrEngine {
 
     await source.readPixels(area);
     const options: image.InitializationOptions = {
-      editable: false,
-      pixelFormat: image.PixelMapFormat.BGRA_8888,
+      editable: true,
+      srcPixelFormat: image.PixelMapFormat.BGRA_8888,
+      pixelFormat: image.PixelMapFormat.RGBA_8888,
       size: {
         width: cropW,
         height: cropH
       }
     };
-    return await image.createPixelMap(area.pixels, options);
+    const cropPixelMap = await image.createPixelMap(area.pixels, options);
+
+    // CoreVisionKit textRecognition 要求宽高均 >= 100px，对小车尾裁剪图自动放大提升识别率
+    if (cropW < MIN_OCR_SIDE_PX || cropH < MIN_OCR_SIDE_PX) {
+      const neededScale = Math.max(MIN_OCR_SIDE_PX / cropW, MIN_OCR_SIDE_PX / cropH);
+      const maxScaleByLimit = Math.min(MAX_OCR_SIDE_PX / cropW, MAX_OCR_SIDE_PX / cropH, 4.0);
+      const scaleFactor = Math.min(neededScale, maxScaleByLimit);
+      if (scaleFactor > 1.05) {
+        try {
+          await cropPixelMap.scale(scaleFactor, scaleFactor);
+        } catch (_scaleErr) {
+          // 忽略放大异常，保留原尺寸子图
+        }
+      }
+    }
+
+    return cropPixelMap;
   }
 
   async release(): Promise<void> {

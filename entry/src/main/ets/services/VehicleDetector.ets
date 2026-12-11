@@ -37,6 +37,7 @@ export class VehicleDetector implements IVehicleDetector {
   private backendLabel: string = '未加载';
   private loadedModelPath: string = '';
   private usingNnrt: boolean = false;
+  private nnrtFallbackReason: string = '';
   private lastDiagnosticSummary: string = '模型未初始化';
 
   constructor(context: common.Context, isJointModel: boolean = false) {
@@ -63,6 +64,7 @@ export class VehicleDetector implements IVehicleDetector {
   async init(modelRawfilePath: string, preferNnrt: boolean = true): Promise<void> {
     await this.release();
     this.loadedModelPath = modelRawfilePath;
+    this.nnrtFallbackReason = '';
 
     const modelBuffer = await this.loadModelBufferFromRawfile(modelRawfilePath);
     let loadedModel: mindSporeLite.Model | undefined = undefined;
@@ -85,6 +87,7 @@ export class VehicleDetector implements IVehicleDetector {
         loadedModel = await this.loadCpuModelFromBuffer(modelBuffer);
         this.backendLabel = 'CPU(回退)';
         this.usingNnrt = false;
+        this.nnrtFallbackReason = `${err.code}`;
       }
     } else {
       loadedModel = await this.loadCpuModelFromBuffer(modelBuffer);
@@ -177,7 +180,7 @@ export class VehicleDetector implements IVehicleDetector {
         'NNRt 运行时推理异常或输出退化 (%{public}s)，自动切换 CPU 重新推理',
         reason
       );
-      await this.fallbackToCpuOnRuntimeError();
+      await this.fallbackToCpuOnRuntimeError(reason);
       runResult = await this.runModelPredict(prepared);
     }
 
@@ -188,9 +191,13 @@ export class VehicleDetector implements IVehicleDetector {
     const diag = runResult.diagnostics;
     const maxScorePct = Math.round(diag.maxVehicleScore * 100);
     const suffix = diag.isDegenerate ? ` (${diag.reason})` : '';
+    const fallbackNote =
+      runResult.detections.length === 0 && this.nnrtFallbackReason
+        ? ` (回退:${this.nnrtFallbackReason})`
+        : '';
     this.lastDiagnosticSummary =
       `[${this.backendLabel}] 帧${srcWidth}x${srcHeight}(fmt=${imageInfo.pixelFormat}) ` +
-      `检出${runResult.detections.length}车 车类最高${maxScorePct}%${suffix}`;
+      `检出${runResult.detections.length}车 车类最高${maxScorePct}%${suffix}${fallbackNote}`;
 
     return runResult.detections;
   }
@@ -258,7 +265,7 @@ export class VehicleDetector implements IVehicleDetector {
     };
   }
 
-  private async fallbackToCpuOnRuntimeError(): Promise<void> {
+  private async fallbackToCpuOnRuntimeError(reason: string): Promise<void> {
     if (!this.loadedModelPath) {
       return;
     }
@@ -268,6 +275,7 @@ export class VehicleDetector implements IVehicleDetector {
     this.model = cpuModel;
     this.usingNnrt = false;
     this.backendLabel = 'CPU(自动回退)';
+    this.nnrtFallbackReason = reason.slice(0, 24);
     this.inspectInputShape(cpuModel);
   }
 

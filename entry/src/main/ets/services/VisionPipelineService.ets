@@ -38,6 +38,7 @@ export class VisionPipelineService {
   private activeSourceType: VideoSourceType = 'LIVE_CAMERA';
   private modelStatusMessage: string = '模型未初始化';
   private ocrAvailable: boolean = false;
+  private ocrInitError: string = '';
 
   private encounterMap: Map<string, EncounterRecord> = new Map<string, EncounterRecord>();
   private nextEncounterId: number = 1;
@@ -108,9 +109,11 @@ export class VisionPipelineService {
     try {
       await this.ocrEngine.init();
       this.ocrAvailable = true;
+      this.ocrInitError = '';
     } catch (error) {
       const err = error as Error;
       this.ocrAvailable = false;
+      this.ocrInitError = err.message;
       hilog.warn(DOMAIN, TAG, 'OCR 引擎初始化失败: %{public}s', err.message);
     }
   }
@@ -216,25 +219,46 @@ export class VisionPipelineService {
       }
     }
 
-    if (detections.length > 0 && this.ocrAvailable) {
-      const topCandidates = selectTopKCandidates(
-        detections,
-        frameW,
-        frameH,
-        MAX_OCR_VEHICLES_PER_FRAME
-      );
-      let firstRawOcrSnippet = '';
-      let matchedAnyPlate = false;
-      for (let i = 0; i < topCandidates.length; i++) {
-        await this.enrichDetectionWithOcr(pixelMap, topCandidates[i], frameW, frameH);
-        if (topCandidates[i].plateInfo) {
-          matchedAnyPlate = true;
-        } else if (!firstRawOcrSnippet && topCandidates[i].rawOcrTexts.length > 0) {
-          firstRawOcrSnippet = topCandidates[i].rawOcrTexts.join(' ').slice(0, 24);
+    if (detections.length > 0) {
+      if (!this.ocrAvailable) {
+        frameStatusMessage = `${frameStatusMessage} | OCR未就绪(${this.ocrInitError})`;
+      } else {
+        const topCandidates = selectTopKCandidates(
+          detections,
+          frameW,
+          frameH,
+          MAX_OCR_VEHICLES_PER_FRAME
+        );
+        let firstMatchedPlate = '';
+        let firstRawOcrSnippet = '';
+        let lastCropInfo = '';
+        for (let i = 0; i < topCandidates.length; i++) {
+          const cropInfo = await this.enrichDetectionWithOcr(
+            pixelMap,
+            topCandidates[i],
+            frameW,
+            frameH
+          );
+          if (cropInfo) {
+            lastCropInfo = cropInfo;
+          }
+          const plateInfo = topCandidates[i].plateInfo;
+          if (!firstMatchedPlate && plateInfo) {
+            firstMatchedPlate = plateInfo.plateNo;
+          } else if (!firstRawOcrSnippet && topCandidates[i].rawOcrTexts.length > 0) {
+            firstRawOcrSnippet = topCandidates[i].rawOcrTexts.join(' ').slice(0, 24);
+          }
         }
-      }
-      if (!matchedAnyPlate && firstRawOcrSnippet) {
-        frameStatusMessage = `${frameStatusMessage} | OCR:[${firstRawOcrSnippet}]`;
+        const ocrErr = this.ocrEngine.getLastError();
+        if (firstMatchedPlate) {
+          frameStatusMessage = `${frameStatusMessage} | 车牌:${firstMatchedPlate}`;
+        } else if (firstRawOcrSnippet) {
+          frameStatusMessage = `${frameStatusMessage} | OCR:[${firstRawOcrSnippet}]`;
+        } else if (ocrErr) {
+          frameStatusMessage = `${frameStatusMessage} | OCR错:${ocrErr}`;
+        } else if (lastCropInfo) {
+          frameStatusMessage = `${frameStatusMessage} | OCR:空(${lastCropInfo})`;
+        }
       }
     }
 
@@ -260,18 +284,23 @@ export class VisionPipelineService {
     target: DetectionResult,
     frameW: number,
     frameH: number
-  ): Promise<void> {
+  ): Promise<string> {
     const cropBox = computeTailCropBox(target.boundingBox, frameW, frameH, 0.4, 24);
     if (!cropBox) {
-      return;
+      return '';
     }
 
+    let cropInfo = `${Math.floor(cropBox.right) - Math.floor(cropBox.left)}x${
+      Math.floor(cropBox.bottom) - Math.floor(cropBox.top)
+    }`;
     let cropPixelMap: image.PixelMap | null = null;
     try {
       cropPixelMap = await this.ocrEngine.cropPixelMapSafely(framePixelMap, cropBox);
       if (!cropPixelMap) {
-        return;
+        return '';
       }
+      const cropImgInfo = await cropPixelMap.getImageInfo();
+      cropInfo = `${cropImgInfo.size.width}x${cropImgInfo.size.height}`;
       const lines = await this.ocrEngine.recognizeCrop(cropPixelMap);
       target.rawOcrTexts = lines;
       const meta = this.ocrEngine.extractVehicleMeta(lines);
@@ -281,9 +310,11 @@ export class VisionPipelineService {
       if (meta.brandModel) {
         target.brandModel = meta.brandModel;
       }
+      return cropInfo;
     } catch (error) {
       const err = error as BusinessError;
       hilog.warn(DOMAIN, TAG, '车尾裁剪 OCR 异常 code=%{public}d msg=%{public}s', err.code, err.message);
+      return cropInfo;
     } finally {
       if (cropPixelMap) {
         try {

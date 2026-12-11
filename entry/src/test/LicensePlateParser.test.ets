@@ -38,5 +38,23 @@ export default function licensePlateParserTest(): void {
       expect(levenshteinDistance('粤B5V985', '粤B5V98S')).assertEqual(1);
       expect(levenshteinDistance('粤B5V985', '京A12345')).assertLarger(4);
     });
+
+    it('parse_repairs_suffix_o_and_i_confusions_without_accepting_invalid_city_letter', 0, () => {
+      const stdRepaired = parseLicensePlate('粤B·5O98I');
+      expect(stdRepaired !== null).assertTrue();
+      expect(stdRepaired?.plateNo).assertEqual('粤B50981');
+      expect(stdRepaired?.plateType).assertEqual(PlateType.STANDARD_BLUE_YELLOW);
+
+      const evRepaired = parseLicensePlate('沪AD123O5');
+      expect(evRepaired !== null).assertTrue();
+      expect(evRepaired?.plateNo).assertEqual('沪AD12305');
+      expect(evRepaired?.plateType).assertEqual(PlateType.NEW_ENERGY);
+
+      const noisyBrackets = parseLicensePlate('[京A/12345]');
+      expect(noisyBrackets !== null).assertTrue();
+      expect(noisyBrackets?.plateNo).assertEqual('京A12345');
+
+      expect(parseLicensePlate('粤O12345')).assertNull();
+    });
   });
 }

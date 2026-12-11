@@ -104,14 +104,61 @@ export function analyzeYoloOutput(
   }
 
   const numClasses = numChannels - 4;
+  const targetClasses = getTargetClassIds(isJointModel);
+  const sampleStride = Math.max(1, Math.floor(numAnchors / 128));
   let maxAnyScore = 0;
   let maxVehicleScore = 0;
   let hasAnyScore = false;
   let hasVehicleScore = false;
 
+  // 1. 全量扫描目标车辆/车牌类别通道，精确统计车辆最高置信度
   for (let anchorIdx = 0; anchorIdx < numAnchors; anchorIdx++) {
+    const baseOffset = isChannelFirst ? anchorIdx : anchorIdx * numChannels;
+    for (let t = 0; t < targetClasses.length; t++) {
+      const cls = targetClasses[t];
+      if (cls >= numClasses) {
+        continue;
+      }
+      const ch = 4 + cls;
+      const score = isChannelFirst
+        ? outputData[ch * numAnchors + baseOffset]
+        : outputData[baseOffset + ch];
+      if (!Number.isFinite(score)) {
+        return {
+          valid: true,
+          isDegenerate: true,
+          maxAnyScore: hasAnyScore ? maxAnyScore : 0,
+          maxVehicleScore: hasVehicleScore ? maxVehicleScore : 0,
+          reason: '输出分值包含 NaN/Inf'
+        };
+      }
+      if (score < -0.5 || score > 1.5) {
+        return {
+          valid: true,
+          isDegenerate: true,
+          maxAnyScore: hasAnyScore ? maxAnyScore : 0,
+          maxVehicleScore: hasVehicleScore ? maxVehicleScore : 0,
+          reason: '输出分值超出概率区间'
+        };
+      }
+      if (!hasVehicleScore || score > maxVehicleScore) {
+        maxVehicleScore = score;
+        hasVehicleScore = true;
+      }
+      if (!hasAnyScore || score > maxAnyScore) {
+        maxAnyScore = score;
+        hasAnyScore = true;
+      }
+    }
+  }
+
+  // 2. 按步长抽样扫描坐标通道与全类别，检查 NaN/Inf、越界及全零退化
+  for (let anchorIdx = 0; anchorIdx < numAnchors; anchorIdx += sampleStride) {
+    const baseOffset = isChannelFirst ? anchorIdx : anchorIdx * numChannels;
     for (let c = 0; c < 4; c++) {
-      const coord = readTensorValue(outputData, c, anchorIdx, numChannels, numAnchors, isChannelFirst);
+      const coord = isChannelFirst
+        ? outputData[c * numAnchors + baseOffset]
+        : outputData[baseOffset + c];
       if (!Number.isFinite(coord)) {
         return {
           valid: true,
@@ -124,14 +171,10 @@ export function analyzeYoloOutput(
     }
 
     for (let cls = 0; cls < numClasses; cls++) {
-      const score = readTensorValue(
-        outputData,
-        4 + cls,
-        anchorIdx,
-        numChannels,
-        numAnchors,
-        isChannelFirst
-      );
+      const ch = 4 + cls;
+      const score = isChannelFirst
+        ? outputData[ch * numAnchors + baseOffset]
+        : outputData[baseOffset + ch];
       if (!Number.isFinite(score)) {
         return {
           valid: true,
@@ -153,12 +196,6 @@ export function analyzeYoloOutput(
       if (!hasAnyScore || score > maxAnyScore) {
         maxAnyScore = score;
         hasAnyScore = true;
-      }
-      if (mapClassIdToVehicleCategory(cls, isJointModel) !== null) {
-        if (!hasVehicleScore || score > maxVehicleScore) {
-          maxVehicleScore = score;
-          hasVehicleScore = true;
-        }
       }
     }
   }
@@ -289,21 +326,27 @@ export function decodeYoloOutput(
   }
 
   const numClasses = numChannels - 4;
+  const targetClasses = getTargetClassIds(isJointModel);
   const rawCandidates: DetectionResult[] = [];
+  const ch1Offset = numAnchors;
+  const ch2Offset = numAnchors * 2;
+  const ch3Offset = numAnchors * 3;
 
   for (let anchorIdx = 0; anchorIdx < numAnchors; anchorIdx++) {
     let bestClass = -1;
     let bestScore = confThreshold;
+    const baseOffset = isChannelFirst ? anchorIdx : anchorIdx * numChannels;
 
-    for (let cls = 0; cls < numClasses; cls++) {
-      const score = readTensorValue(
-        outputData,
-        4 + cls,
-        anchorIdx,
-        numChannels,
-        numAnchors,
-        isChannelFirst
-      );
+    // 仅扫描目标车辆/车牌类别通道，跳过无关 COCO 类别
+    for (let t = 0; t < targetClasses.length; t++) {
+      const cls = targetClasses[t];
+      if (cls >= numClasses) {
+        continue;
+      }
+      const ch = 4 + cls;
+      const score = isChannelFirst
+        ? outputData[ch * numAnchors + baseOffset]
+        : outputData[baseOffset + ch];
       if (score >= bestScore) {
         bestScore = score;
         bestClass = cls;
@@ -319,10 +362,10 @@ export function decodeYoloOutput(
       continue;
     }
 
-    let cx = readTensorValue(outputData, 0, anchorIdx, numChannels, numAnchors, isChannelFirst);
-    let cy = readTensorValue(outputData, 1, anchorIdx, numChannels, numAnchors, isChannelFirst);
-    let boxW = readTensorValue(outputData, 2, anchorIdx, numChannels, numAnchors, isChannelFirst);
-    let boxH = readTensorValue(outputData, 3, anchorIdx, numChannels, numAnchors, isChannelFirst);
+    let cx = isChannelFirst ? outputData[baseOffset] : outputData[baseOffset];
+    let cy = isChannelFirst ? outputData[ch1Offset + baseOffset] : outputData[baseOffset + 1];
+    let boxW = isChannelFirst ? outputData[ch2Offset + baseOffset] : outputData[baseOffset + 2];
+    let boxH = isChannelFirst ? outputData[ch3Offset + baseOffset] : outputData[baseOffset + 3];
 
     // 兼容某些导出配置下坐标被归一化至 [0, 1] 的情况
     if (cx <= 2.0 && cy <= 2.0 && boxW <= 1.5 && boxH <= 1.5) {
@@ -411,16 +454,6 @@ function extractMatrixDimensions(outputShape: number[]): number[] | null {
   return null;
 }
 
-function readTensorValue(
-  data: Float32Array,
-  channelIdx: number,
-  anchorIdx: number,
-  numChannels: number,
-  numAnchors: number,
-  isChannelFirst: boolean
-): number {
-  if (isChannelFirst) {
-    return data[channelIdx * numAnchors + anchorIdx];
-  }
-  return data[anchorIdx * numChannels + channelIdx];
+function getTargetClassIds(isJointModel: boolean): number[] {
+  return isJointModel ? [0, 1] : [2, 3, 5, 7];
 }
