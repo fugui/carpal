@@ -26,6 +26,59 @@ export enum ThermalPolicyState {
   HOT_SUSPENDED = 'HOT_SUSPENDED'
 }
 
+/** 统一视频帧源类型 */
+export type VideoSourceType = 'LIVE_CAMERA' | 'VIDEO_FILE' | 'USB_UVC';
+
+/** 本地录像回放运行模式 */
+export type VideoPlaybackMode = 'REALTIME_DEBUG' | 'FAST_SCAN';
+
+/** 相机连接设备偏好（预留外置 USB/UVC 扩展） */
+export type CameraConnectionPreference = 'BUILT_IN' | 'USB_PLUGIN';
+
+/** 内部统一错误码（对应 docs/03-api/01-module-contracts.md） */
+export enum CarPalErrorCode {
+  ERR_CAMERA_PERMISSION_DENIED = 1001,
+  ERR_CAMERA_SESSION_FAILED = 1002,
+  ERR_VIDEO_FILE_UNSUPPORTED = 1003,
+  ERR_MODEL_LOAD_FAILED = 2001,
+  ERR_OCR_UNAVAILABLE = 2002,
+  ERR_RDB_INIT_FAILED = 3001,
+  ERR_THERMAL_SUSPENDED = 4001
+}
+
+/** CarPal 业务异常基类 */
+export class CarPalError extends Error {
+  readonly code: CarPalErrorCode;
+
+  constructor(code: CarPalErrorCode, message: string) {
+    super(message);
+    this.name = 'CarPalError';
+    this.code = code;
+  }
+}
+
+/** 定位与道路快照 */
+export interface LocationSnapshot {
+  latitude: number;
+  longitude: number;
+  speedKmh: number;
+  roadName: string;
+  timestamp: number;
+}
+
+/** 本地录像文件元数据 */
+export interface VideoMetadataInfo {
+  durationMs: number;
+  width: number;
+  height: number;
+}
+
+/** OCR 文本解析出的车辆结构化元信息 */
+export interface OcrVehicleMeta {
+  plateInfo?: LicensePlateInfo;
+  brandModel?: string;
+}
+
 /** 归一化或像素级矩形边界框 */
 export interface BoundingBox {
   left: number;

@@ -1,57 +1,460 @@
-import { EncounterRecord, ThermalPolicyState } from '../models/CarPalTypes';
+import { common } from '@kit.AbilityKit';
+import { image } from '@kit.ImageKit';
+import {
+  DetectionResult,
+  EncounterRecord,
+  PlateType,
+  ThermalPolicyState,
+  VideoPlaybackMode,
+  VideoSourceType
+} from '../models/CarPalTypes';
+import { checkAndRequestPermissions } from '../services/PermissionHelper';
+import { PipelineFrameResult } from '../services/ServiceContracts';
+import { VideoFileFrameSource } from '../services/VideoFileFrameSource';
+import { VisionPipelineService } from '../services/VisionPipelineService';
 
 /**
- * CarPal 车伴主界面骨架。
- * 采用深色车载 HUD 风格与响应式分割布局：
- * - 竖屏上下分栏，横屏左右分栏；
- * - 预览区后续挂载 CameraKit + XComponent；
- * - 记录区展示实时识别状态与同行车辆列表。
+ * CarPal 车伴主界面（M1 视觉闭环版）：
+ * - 竖屏上下分栏 / 横屏左右分栏响应式车载深色 HUD；
+ * - 支持真实 CameraKit XComponent 双流预览 + Canvas 检测叠框 + 1x/2x 变焦；
+ * - 支持导入本地 MP4 录像回放（1x 调试预览 / 极速扫描 / 暂停步进）。
  */
 @Entry
 @Component
 struct Index {
   @State private isLandscape: boolean = false;
   @State private thermalState: ThermalPolicyState = ThermalPolicyState.NORMAL;
-  @State private currentRoad: string = '等待定位接入...';
+  @State private activeSourceType: VideoSourceType = 'LIVE_CAMERA';
+  @State private videoMode: VideoPlaybackMode = 'REALTIME_DEBUG';
+  @State private cameraGranted: boolean = false;
+  @State private isRunning: boolean = false;
+  @State private isVideoPaused: boolean = false;
+  @State private zoomRatio: number = 1.0;
+
+  @State private currentRoad: string = '等待相机或录像启动...';
+  @State private statusBanner: string = '正在初始化端侧视觉引擎...';
+  @State private latencyMs: number = 0;
+  @State private videoCurrentMs: number = 0;
+  @State private videoDurationMs: number = 0;
   @State private encounters: EncounterRecord[] = [];
+  @State private videoPreviewPixelMap: image.PixelMap | undefined = undefined;
+
+  private xComponentController: XComponentController = new XComponentController();
+  private canvasSettings: RenderingContextSettings = new RenderingContextSettings(true);
+  private overlayContext: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.canvasSettings);
+
+  private pipeline: VisionPipelineService | undefined = undefined;
+  private surfaceId: string = '';
+  private canvasWidth: number = 0;
+  private canvasHeight: number = 0;
+  private latestDetections: DetectionResult[] = [];
+  private latestFrameWidth: number = 1280;
+  private latestFrameHeight: number = 720;
+
+  async aboutToAppear(): Promise<void> {
+    const context = getContext(this) as common.UIAbilityContext;
+    const permResult = await checkAndRequestPermissions(context);
+    this.cameraGranted = permResult.cameraGranted;
+    if (!permResult.cameraGranted) {
+      this.statusBanner = '未授予相机权限：请开启相机权限，或使用“导入录像”离线调试';
+    }
+
+    const service = new VisionPipelineService(context);
+    service.setOnResultListener((result: PipelineFrameResult) => {
+      this.handlePipelineResult(result);
+    });
+    service.setOnPreviewPixelMapListener((preview: image.PixelMap) => {
+      this.swapVideoPreviewPixelMap(preview);
+    });
+    service.setOnVideoProgressListener((currentMs: number, durationMs: number) => {
+      this.videoCurrentMs = currentMs;
+      this.videoDurationMs = durationMs;
+    });
+
+    await service.init();
+    this.pipeline = service;
+    if (permResult.cameraGranted) {
+      this.statusBanner = service.getModelStatusMessage();
+      if (this.surfaceId && this.activeSourceType === 'LIVE_CAMERA' && !this.isRunning) {
+        await this.startLiveCamera();
+      }
+    }
+  }
+
+  async aboutToDisappear(): Promise<void> {
+    if (this.pipeline) {
+      await this.pipeline.release();
+      this.pipeline = undefined;
+    }
+    this.releaseCurrentPreviewPixelMap();
+  }
+
+  private handlePipelineResult(result: PipelineFrameResult): void {
+    this.latestDetections = result.detections;
+    this.latestFrameWidth = result.frameWidth > 0 ? result.frameWidth : 1280;
+    this.latestFrameHeight = result.frameHeight > 0 ? result.frameHeight : 720;
+    this.latencyMs = result.latencyMs;
+    this.encounters = result.encounters;
+    this.statusBanner = result.statusMessage;
+    this.currentRoad = result.sourceType === 'VIDEO_FILE' ? '录像回放分析' : '后置相机实时识别';
+    this.redrawDetectionOverlay();
+  }
+
+  private swapVideoPreviewPixelMap(nextPixelMap: image.PixelMap): void {
+    const previous = this.videoPreviewPixelMap;
+    this.videoPreviewPixelMap = nextPixelMap;
+    if (previous) {
+      // 延迟释放上一帧展示图，防止 Image 组件尚未完成切帧渲染时释放底层缓冲
+      setTimeout(() => {
+        previous.release().catch(() => {
+          // 忽略释放异常
+        });
+      }, 60);
+    }
+  }
+
+  private releaseCurrentPreviewPixelMap(): void {
+    if (this.videoPreviewPixelMap) {
+      const target = this.videoPreviewPixelMap;
+      this.videoPreviewPixelMap = undefined;
+      target.release().catch(() => {
+        // 忽略释放异常
+      });
+    }
+  }
+
+  private async startLiveCamera(): Promise<void> {
+    if (!this.pipeline || !this.surfaceId || !this.cameraGranted) {
+      return;
+    }
+    try {
+      await this.pipeline.bindCameraPreview(this.surfaceId);
+      await this.pipeline.startCamera();
+      this.activeSourceType = 'LIVE_CAMERA';
+      this.isRunning = true;
+      this.currentRoad = '后置相机实时识别';
+      this.statusBanner = this.pipeline.getModelStatusMessage();
+    } catch (error) {
+      const err = error as Error;
+      this.isRunning = false;
+      this.statusBanner = `相机启动失败: ${err.message}`;
+    }
+  }
+
+  private async toggleLiveCamera(): Promise<void> {
+    if (!this.pipeline) {
+      return;
+    }
+    if (this.activeSourceType === 'LIVE_CAMERA' && this.isRunning) {
+      await this.pipeline.stopActiveSource();
+      this.isRunning = false;
+      this.latestDetections = [];
+      this.redrawDetectionOverlay();
+      return;
+    }
+    if (!this.cameraGranted) {
+      const context = getContext(this) as common.UIAbilityContext;
+      const perm = await checkAndRequestPermissions(context);
+      this.cameraGranted = perm.cameraGranted;
+      if (!perm.cameraGranted) {
+        this.statusBanner = '请在系统设置中授予 CarPal 相机权限';
+        return;
+      }
+    }
+    this.activeSourceType = 'LIVE_CAMERA';
+    this.releaseCurrentPreviewPixelMap();
+    if (this.surfaceId) {
+      await this.startLiveCamera();
+    }
+  }
+
+  private async switchZoom(targetZoom: number): Promise<void> {
+    this.zoomRatio = targetZoom;
+    if (this.pipeline && this.activeSourceType === 'LIVE_CAMERA' && this.isRunning) {
+      await this.pipeline.setCameraZoom(targetZoom);
+    }
+  }
+
+  private async importAndPlayVideo(): Promise<void> {
+    if (!this.pipeline) {
+      return;
+    }
+    const context = getContext(this) as common.UIAbilityContext;
+    const uri = await VideoFileFrameSource.pickLocalVideoUri(context);
+    if (!uri) {
+      return;
+    }
+
+    try {
+      await this.pipeline.stopActiveSource();
+      this.activeSourceType = 'VIDEO_FILE';
+      this.surfaceId = '';
+      this.isVideoPaused = false;
+      this.latestDetections = [];
+      this.redrawDetectionOverlay();
+
+      const meta = await this.pipeline.openAndStartVideo(uri, this.videoMode);
+      this.videoDurationMs = meta.durationMs;
+      this.videoCurrentMs = 0;
+      this.isRunning = true;
+      this.currentRoad = '录像回放分析';
+      this.statusBanner = this.pipeline.getModelStatusMessage();
+    } catch (error) {
+      const err = error as Error;
+      this.isRunning = false;
+      this.statusBanner = `录像打开失败: ${err.message}`;
+    }
+  }
+
+  private toggleVideoPause(): void {
+    if (!this.pipeline || this.activeSourceType !== 'VIDEO_FILE') {
+      return;
+    }
+    if (this.isVideoPaused) {
+      this.pipeline.resumeVideo();
+      this.isVideoPaused = false;
+    } else {
+      this.pipeline.pauseVideo();
+      this.isVideoPaused = true;
+    }
+  }
+
+  private stepVideoFrame(): void {
+    if (!this.pipeline || this.activeSourceType !== 'VIDEO_FILE') {
+      return;
+    }
+    this.isVideoPaused = true;
+    this.pipeline.stepVideoFrame();
+  }
+
+  private toggleVideoMode(): void {
+    const nextMode: VideoPlaybackMode =
+      this.videoMode === 'REALTIME_DEBUG' ? 'FAST_SCAN' : 'REALTIME_DEBUG';
+    this.videoMode = nextMode;
+    if (this.pipeline && this.activeSourceType === 'VIDEO_FILE') {
+      this.pipeline.setVideoPlaybackMode(nextMode);
+    }
+  }
+
+  private formatDuration(ms: number): string {
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    const min = Math.floor(totalSec / 60);
+    const sec = totalSec % 60;
+    const minStr = min < 10 ? `0${min}` : `${min}`;
+    const secStr = sec < 10 ? `0${sec}` : `${sec}`;
+    return `${minStr}:${secStr}`;
+  }
+
+  private redrawDetectionOverlay(): void {
+    if (this.canvasWidth <= 0 || this.canvasHeight <= 0) {
+      return;
+    }
+    const ctx = this.overlayContext;
+    ctx.clearRect(0, 0, this.canvasWidth, this.canvasHeight);
+    if (this.latestDetections.length === 0) {
+      return;
+    }
+
+    const scale = Math.min(
+      this.canvasWidth / Math.max(1, this.latestFrameWidth),
+      this.canvasHeight / Math.max(1, this.latestFrameHeight)
+    );
+    const drawW = this.latestFrameWidth * scale;
+    const drawH = this.latestFrameHeight * scale;
+    const offsetX = (this.canvasWidth - drawW) / 2;
+    const offsetY = (this.canvasHeight - drawH) / 2;
+
+    for (let i = 0; i < this.latestDetections.length; i++) {
+      const det = this.latestDetections[i];
+      const left = offsetX + det.boundingBox.left * scale;
+      const top = offsetY + det.boundingBox.top * scale;
+      const width = (det.boundingBox.right - det.boundingBox.left) * scale;
+      const height = (det.boundingBox.bottom - det.boundingBox.top) * scale;
+
+      const isNewEnergy = det.plateInfo?.plateType === PlateType.NEW_ENERGY;
+      const strokeColor = isNewEnergy ? '#22C55E' : '#3B82F6';
+
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(left, top, width, height);
+
+      const plateText = det.plateInfo?.plateNo ?? det.category;
+      const brandText = det.brandModel ? ` ${det.brandModel}` : '';
+      const label = `${plateText}${brandText}`;
+      const labelY = Math.max(18, top - 4);
+
+      ctx.fillStyle = 'rgba(11, 13, 16, 0.78)';
+      ctx.fillRect(left, labelY - 16, Math.min(220, label.length * 10 + 14), 18);
+      ctx.fillStyle = '#F2F4F8';
+      ctx.font = '12vp sans-serif';
+      ctx.fillText(label, left + 6, labelY - 3);
+    }
+  }
 
   build() {
     Flex({
       direction: this.isLandscape ? FlexDirection.Row : FlexDirection.Column
     }) {
-      // 上/左侧：相机预览与检测框叠加区（M1 阶段接入 XComponent）
+      // 上/左侧：实时相机预览或录像回放画布 + 检测叠框 + 悬浮控制栏
       Stack({ alignContent: Alignment.TopStart }) {
-        Column() {
-          Text('后置相机预览区（待接入 CameraKit）')
-            .fontSize(16)
+        if (this.activeSourceType === 'LIVE_CAMERA') {
+          XComponent({
+            id: 'carpal_camera_preview',
+            type: XComponentType.SURFACE,
+            controller: this.xComponentController
+          })
+            .width('100%')
+            .height('100%')
+            .onLoad(async () => {
+              this.surfaceId = this.xComponentController.getXComponentSurfaceId();
+              if (this.pipeline && this.cameraGranted) {
+                await this.startLiveCamera();
+              }
+            })
+            .onDestroy(() => {
+              this.surfaceId = '';
+            })
+        } else {
+          if (this.videoPreviewPixelMap) {
+            Image(this.videoPreviewPixelMap)
+              .width('100%')
+              .height('100%')
+              .objectFit(ImageFit.Contain)
+              .backgroundColor($r('app.color.hud_surface'))
+          } else {
+            Column() {
+              Text('录像帧等待加载中...')
+                .fontSize(14)
+                .fontColor($r('app.color.hud_text_secondary'))
+            }
+            .width('100%')
+            .height('100%')
+            .justifyContent(FlexAlign.Center)
+            .backgroundColor($r('app.color.hud_surface'))
+          }
+        }
+
+        // 透明检测框叠加层
+        Canvas(this.overlayContext)
+          .width('100%')
+          .height('100%')
+          .hitTestBehavior(HitTestMode.None)
+          .onAreaChange((_oldArea: Area, newArea: Area) => {
+            this.canvasWidth = Number(newArea.width);
+            this.canvasHeight = Number(newArea.height);
+            this.redrawDetectionOverlay();
+          })
+
+        // 顶部状态胶囊
+        Row({ space: 8 }) {
+          Text(`温控: ${this.thermalState}`)
+            .fontSize(11)
             .fontColor($r('app.color.hud_text_primary'))
-          Text('NPU 目标检测 + CoreVisionKit 车牌识别')
-            .fontSize(12)
-            .fontColor($r('app.color.hud_text_secondary'))
-            .margin({ top: 6 })
+            .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+            .backgroundColor('#AA0B0D10')
+            .borderRadius(6)
+
+          Text(`耗时: ${this.latencyMs}ms`)
+            .fontSize(11)
+            .fontColor($r('app.color.hud_accent'))
+            .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+            .backgroundColor('#AA0B0D10')
+            .borderRadius(6)
+
+          if (this.activeSourceType === 'VIDEO_FILE') {
+            Text(
+              `${this.formatDuration(this.videoCurrentMs)} / ${this.formatDuration(this.videoDurationMs)}`
+            )
+              .fontSize(11)
+              .fontColor($r('app.color.hud_text_primary'))
+              .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+              .backgroundColor('#AA0B0D10')
+              .borderRadius(6)
+          }
+        }
+        .padding(10)
+
+        // 底部悬浮控制条
+        Column() {
+          Blank()
+          Row({ space: 6 }) {
+            Button(this.activeSourceType === 'LIVE_CAMERA' && this.isRunning ? '暂停相机' : '实时相机')
+              .fontSize(11)
+              .height(30)
+              .backgroundColor(
+                this.activeSourceType === 'LIVE_CAMERA' ? $r('app.color.hud_accent') : '#CC161A20'
+              )
+              .onClick(() => {
+                this.toggleLiveCamera();
+              })
+
+            Button('导入录像')
+              .fontSize(11)
+              .height(30)
+              .backgroundColor(
+                this.activeSourceType === 'VIDEO_FILE' ? $r('app.color.hud_accent') : '#CC161A20'
+              )
+              .onClick(() => {
+                this.importAndPlayVideo();
+              })
+
+            if (this.activeSourceType === 'LIVE_CAMERA') {
+              Button('1x')
+                .fontSize(11)
+                .height(30)
+                .backgroundColor(this.zoomRatio < 1.5 ? $r('app.color.hud_accent') : '#CC161A20')
+                .onClick(() => {
+                  this.switchZoom(1.0);
+                })
+
+              Button('2x')
+                .fontSize(11)
+                .height(30)
+                .backgroundColor(this.zoomRatio >= 1.5 ? $r('app.color.hud_accent') : '#CC161A20')
+                .onClick(() => {
+                  this.switchZoom(2.0);
+                })
+            } else {
+              Button(this.videoMode === 'REALTIME_DEBUG' ? '1x调试' : '极速扫')
+                .fontSize(11)
+                .height(30)
+                .backgroundColor('#CC161A20')
+                .onClick(() => {
+                  this.toggleVideoMode();
+                })
+
+              Button(this.isVideoPaused ? '继续' : '暂停')
+                .fontSize(11)
+                .height(30)
+                .backgroundColor('#CC161A20')
+                .onClick(() => {
+                  this.toggleVideoPause();
+                })
+
+              Button('单步')
+                .fontSize(11)
+                .height(30)
+                .backgroundColor('#CC161A20')
+                .onClick(() => {
+                  this.stepVideoFrame();
+                })
+            }
+          }
+          .width('100%')
+          .padding({ left: 10, right: 10, bottom: 10 })
         }
         .width('100%')
         .height('100%')
-        .justifyContent(FlexAlign.Center)
-        .backgroundColor($r('app.color.hud_surface'))
-
-        Row() {
-          Text(`温控状态: ${this.thermalState}`)
-            .fontSize(12)
-            .fontColor($r('app.color.hud_text_primary'))
-            .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-            .backgroundColor('#99000000')
-            .borderRadius(6)
-        }
-        .padding(12)
+        .hitTestBehavior(HitTestMode.Transparent)
       }
       .width(this.isLandscape ? '50%' : '100%')
       .height(this.isLandscape ? '100%' : '45%')
+      .backgroundColor($r('app.color.hud_surface'))
 
-      // 下/右侧：当前道路摘要与同行车辆列表
+      // 下/右侧：模型状态提示、当前道路摘要与同行车辆列表
       Column() {
         Row() {
-          Text('同行车辆记录')
+          Text(`同行车辆 (${this.encounters.length})`)
             .fontSize(16)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.hud_text_primary'))
@@ -59,16 +462,37 @@ struct Index {
           Text(this.currentRoad)
             .fontSize(12)
             .fontColor($r('app.color.hud_text_secondary'))
+          if (this.encounters.length > 0) {
+            Button('清空')
+              .fontSize(11)
+              .height(26)
+              .margin({ left: 8 })
+              .backgroundColor($r('app.color.hud_surface'))
+              .fontColor($r('app.color.hud_text_secondary'))
+              .onClick(() => {
+                if (this.pipeline) {
+                  this.pipeline.clearSessionEncounters();
+                }
+                this.encounters = [];
+              })
+          }
         }
         .width('100%')
-        .padding({ left: 16, right: 16, top: 12, bottom: 10 })
+        .padding({ left: 16, right: 16, top: 12, bottom: 6 })
+
+        // 状态与模型提示条
+        Text(this.statusBanner)
+          .fontSize(11)
+          .fontColor($r('app.color.hud_text_secondary'))
+          .width('100%')
+          .padding({ left: 16, right: 16, bottom: 8 })
 
         if (this.encounters.length === 0) {
           Column() {
             Text('暂无同行车辆记录')
               .fontSize(14)
               .fontColor($r('app.color.hud_text_secondary'))
-            Text('行驶中识别到同向车辆后将在此处实时显示')
+            Text('可连接真机相机行驶识别，或点击“导入录像”回放行车 MP4')
               .fontSize(12)
               .fontColor($r('app.color.hud_text_secondary'))
               .margin({ top: 6 })
@@ -76,6 +500,7 @@ struct Index {
           .width('100%')
           .layoutWeight(1)
           .justifyContent(FlexAlign.Center)
+          .padding({ left: 16, right: 16 })
         } else {
           List({ space: 8 }) {
             ForEach(this.encounters, (item: EncounterRecord) => {

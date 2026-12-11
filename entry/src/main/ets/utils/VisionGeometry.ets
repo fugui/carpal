@@ -1,0 +1,296 @@
+import { BoundingBox, DetectionResult, VehicleCategory } from '../models/CarPalTypes';
+
+/** Letterbox 缩放与边距填充元信息 */
+export interface LetterboxTransform {
+  scale: number;
+  padX: number;
+  padY: number;
+  inputWidth: number;
+  inputHeight: number;
+  srcWidth: number;
+  srcHeight: number;
+}
+
+/** YOLO 模型输入张量与坐标反算变换 */
+export interface YoloInputTensorData {
+  data: Float32Array;
+  transform: LetterboxTransform;
+}
+
+/** 数值区间截断 */
+export function clampValue(val: number, min: number, max: number): number {
+  if (max < min) {
+    return min;
+  }
+  if (val < min) {
+    return min;
+  }
+  if (val > max) {
+    return max;
+  }
+  return val;
+}
+
+/**
+ * 计算原图到模型静态输入尺寸的等比 Letterbox 变换参数。
+ */
+export function computeLetterboxTransform(
+  srcWidth: number,
+  srcHeight: number,
+  inputWidth: number,
+  inputHeight: number
+): LetterboxTransform {
+  const safeSrcW = Math.max(1, srcWidth);
+  const safeSrcH = Math.max(1, srcHeight);
+  const safeInW = Math.max(1, inputWidth);
+  const safeInH = Math.max(1, inputHeight);
+
+  const scale = Math.min(safeInW / safeSrcW, safeInH / safeSrcH);
+  const resizedW = safeSrcW * scale;
+  const resizedH = safeSrcH * scale;
+  const padX = (safeInW - resizedW) / 2;
+  const padY = (safeInH - resizedH) / 2;
+
+  return {
+    scale: scale,
+    padX: padX,
+    padY: padY,
+    inputWidth: safeInW,
+    inputHeight: safeInH,
+    srcWidth: safeSrcW,
+    srcHeight: safeSrcH
+  };
+}
+
+/**
+ * 对矩形边界框执行安全截断，保证坐标完全落在图像有效宽高范围内且不倒置。
+ */
+export function clampBoundingBox(
+  box: BoundingBox,
+  imgWidth: number,
+  imgHeight: number
+): BoundingBox {
+  const safeW = Math.max(0, imgWidth);
+  const safeH = Math.max(0, imgHeight);
+  const rawLeft = Math.min(box.left, box.right);
+  const rawRight = Math.max(box.left, box.right);
+  const rawTop = Math.min(box.top, box.bottom);
+  const rawBottom = Math.max(box.top, box.bottom);
+
+  const left = clampValue(rawLeft, 0, safeW);
+  const right = clampValue(rawRight, left, safeW);
+  const top = clampValue(rawTop, 0, safeH);
+  const bottom = clampValue(rawBottom, top, safeH);
+
+  return {
+    left: left,
+    top: top,
+    right: right,
+    bottom: bottom
+  };
+}
+
+/**
+ * 基于整车框计算车尾下部（默认纵向 40%~100%）安全裁剪区域。
+ * 若裁剪后宽高任一维小于 minSizePx，则返回 null 以跳过无效 OCR。
+ */
+export function computeTailCropBox(
+  vehicleBox: BoundingBox,
+  imgWidth: number,
+  imgHeight: number,
+  topRatio: number = 0.4,
+  minSizePx: number = 24
+): BoundingBox | null {
+  const clamped = clampBoundingBox(vehicleBox, imgWidth, imgHeight);
+  const boxHeight = clamped.bottom - clamped.top;
+  const boxWidth = clamped.right - clamped.left;
+  if (boxWidth < minSizePx || boxHeight < minSizePx) {
+    return null;
+  }
+
+  const ratio = clampValue(topRatio, 0, 0.9);
+  const tailTop = Math.floor(clamped.top + boxHeight * ratio);
+  const tailLeft = Math.floor(clamped.left);
+  const tailRight = Math.ceil(clamped.right);
+  const tailBottom = Math.ceil(clamped.bottom);
+
+  const safeCrop = clampBoundingBox(
+    {
+      left: tailLeft,
+      top: tailTop,
+      right: tailRight,
+      bottom: tailBottom
+    },
+    Math.floor(imgWidth),
+    Math.floor(imgHeight)
+  );
+
+  if (
+    safeCrop.right - safeCrop.left < minSizePx ||
+    safeCrop.bottom - safeCrop.top < minSizePx
+  ) {
+    return null;
+  }
+  return safeCrop;
+}
+
+/**
+ * 计算两个矩形边界框的交并比（IoU）。
+ */
+export function computeIoU(a: BoundingBox, b: BoundingBox): number {
+  const interLeft = Math.max(a.left, b.left);
+  const interTop = Math.max(a.top, b.top);
+  const interRight = Math.min(a.right, b.right);
+  const interBottom = Math.min(a.bottom, b.bottom);
+
+  const interW = Math.max(0, interRight - interLeft);
+  const interH = Math.max(0, interBottom - interTop);
+  const interArea = interW * interH;
+  if (interArea <= 0) {
+    return 0;
+  }
+
+  const areaA = Math.max(0, a.right - a.left) * Math.max(0, a.bottom - a.top);
+  const areaB = Math.max(0, b.right - b.left) * Math.max(0, b.bottom - b.top);
+  const unionArea = areaA + areaB - interArea;
+  if (unionArea <= 0) {
+    return 0;
+  }
+  return interArea / unionArea;
+}
+
+/**
+ * 判断检测类别是否属于可进行车尾 OCR 的车辆实体。
+ */
+export function isVehicleEntityCategory(category: VehicleCategory): boolean {
+  return (
+    category === VehicleCategory.CAR ||
+    category === VehicleCategory.BUS ||
+    category === VehicleCategory.TRUCK ||
+    category === VehicleCategory.MOTORCYCLE
+  );
+}
+
+/**
+ * 对单帧车辆检测结果按边界框面积与画面居中度综合评分排序，仅选取前 K 辆近景车辆送入 OCR。
+ */
+export function selectTopKCandidates(
+  detections: DetectionResult[],
+  imgWidth: number,
+  imgHeight: number,
+  maxCount: number = 3
+): DetectionResult[] {
+  if (maxCount <= 0 || detections.length === 0) {
+    return [];
+  }
+
+  const safeW = Math.max(1, imgWidth);
+  const safeH = Math.max(1, imgHeight);
+  const frameArea = safeW * safeH;
+  const centerX = safeW / 2;
+
+  const vehicles: DetectionResult[] = [];
+  for (let i = 0; i < detections.length; i++) {
+    if (isVehicleEntityCategory(detections[i].category)) {
+      vehicles.push(detections[i]);
+    }
+  }
+
+  vehicles.sort((a: DetectionResult, b: DetectionResult) => {
+    const scoreA = computeCandidatePriority(a.boundingBox, frameArea, centerX, safeW);
+    const scoreB = computeCandidatePriority(b.boundingBox, frameArea, centerX, safeW);
+    return scoreB - scoreA;
+  });
+
+  if (vehicles.length <= maxCount) {
+    return vehicles;
+  }
+  return vehicles.slice(0, maxCount);
+}
+
+function computeCandidatePriority(
+  box: BoundingBox,
+  frameArea: number,
+  centerX: number,
+  frameWidth: number
+): number {
+  const width = Math.max(0, box.right - box.left);
+  const height = Math.max(0, box.bottom - box.top);
+  const areaRatio = Math.min(1, (width * height) / frameArea);
+  const boxCenterX = (box.left + box.right) / 2;
+  const centerScore = Math.max(0, 1 - Math.abs(boxCenterX - centerX) / (frameWidth / 2));
+  return areaRatio * 0.7 + centerScore * 0.3;
+}
+
+/**
+ * 将 4 通道像素缓冲（BGRA_8888 或 RGBA_8888）执行 Letterbox 等比缩放并归一化为 YOLO Float32 张量。
+ */
+export function preprocessPixelsToYoloInput(
+  pixels: Uint8Array,
+  srcWidth: number,
+  srcHeight: number,
+  inputWidth: number,
+  inputHeight: number,
+  isBgra: boolean,
+  isNhwc: boolean
+): YoloInputTensorData {
+  const transform = computeLetterboxTransform(srcWidth, srcHeight, inputWidth, inputHeight);
+  const planeSize = transform.inputWidth * transform.inputHeight;
+  const tensorData = new Float32Array(planeSize * 3);
+  const padNorm = 114.0 / 255.0;
+  tensorData.fill(padNorm);
+
+  const resizedW = Math.max(1, Math.round(transform.srcWidth * transform.scale));
+  const resizedH = Math.max(1, Math.round(transform.srcHeight * transform.scale));
+  const startX = Math.max(0, Math.floor(transform.padX));
+  const startY = Math.max(0, Math.floor(transform.padY));
+  const endX = Math.min(transform.inputWidth, startX + resizedW);
+  const endY = Math.min(transform.inputHeight, startY + resizedH);
+
+  const invScale = 1.0 / transform.scale;
+  const rOffset = isBgra ? 2 : 0;
+  const gOffset = 1;
+  const bOffset = isBgra ? 0 : 2;
+  const maxSrcIdx = pixels.length - 4;
+
+  for (let dstY = startY; dstY < endY; dstY++) {
+    const srcY = Math.min(
+      transform.srcHeight - 1,
+      Math.max(0, Math.floor((dstY - transform.padY) * invScale))
+    );
+    const srcRowBase = srcY * transform.srcWidth;
+    const dstRowBase = dstY * transform.inputWidth;
+
+    for (let dstX = startX; dstX < endX; dstX++) {
+      const srcX = Math.min(
+        transform.srcWidth - 1,
+        Math.max(0, Math.floor((dstX - transform.padX) * invScale))
+      );
+      const srcPixelOffset = (srcRowBase + srcX) * 4;
+      if (srcPixelOffset < 0 || srcPixelOffset > maxSrcIdx) {
+        continue;
+      }
+
+      const r = pixels[srcPixelOffset + rOffset] / 255.0;
+      const g = pixels[srcPixelOffset + gOffset] / 255.0;
+      const b = pixels[srcPixelOffset + bOffset] / 255.0;
+      const dstPixelIdx = dstRowBase + dstX;
+
+      if (isNhwc) {
+        const nhwcBase = dstPixelIdx * 3;
+        tensorData[nhwcBase] = r;
+        tensorData[nhwcBase + 1] = g;
+        tensorData[nhwcBase + 2] = b;
+      } else {
+        tensorData[dstPixelIdx] = r;
+        tensorData[planeSize + dstPixelIdx] = g;
+        tensorData[planeSize * 2 + dstPixelIdx] = b;
+      }
+    }
+  }
+
+  return {
+    data: tensorData,
+    transform: transform
+  };
+}
