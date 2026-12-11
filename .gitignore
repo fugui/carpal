@@ -23,6 +23,8 @@ signature/
 
 # 大体积模型与本地临时抓拍（按需在文档说明获取方式）
 *.ms
+# M1/M2 固定基线模型（~6.15 MB）放行入仓以便跨端开箱编译；其余自训/迭代模型保持忽略
+!entry/src/main/resources/rawfile/models/yolov8n.ms
 *.onnx
 *.pt
 *.tflite

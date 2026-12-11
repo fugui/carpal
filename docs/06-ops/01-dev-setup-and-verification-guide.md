@@ -29,7 +29,7 @@
    - **自动 ONNX 兼容修补**：脚本内 [export_onnx.py](../../scripts/models/export_onnx.py) 会自动执行两项 100% 数学等价修补，避免 MindSpore Lite 2.2.x `converter_lite` 解析失败，并通过 `onnxruntime` 校验修补前后误差 `< 1e-3`：
      1. 剥离 SPPF `MaxPool` 上值为默认 `[1, 1]` 的 `dilations` 属性；
      2. 将 DFL 头中 `1x1` 无 bias 常量权重 `Conv` 替换为等价的 `Mul + ReduceSum`，规避 `InferShapeByNNACL` 格式传播异常。
-   - **产物说明**：默认输出至 `entry/src/main/resources/rawfile/models/yolov8n.ms`（FP16 约 `6.2 MB`，被 `.gitignore` 忽略）及随附元信息 `yolov8n.meta.json`（记录 SHA-256、输入排布 `NCHW`、`[1, 3, 640, 640]` / `[1, 84, 8400]` 张量规格与 `benchmark` 余弦相似度校验结果）。
+   - **产物说明**：默认输出至 `entry/src/main/resources/rawfile/models/yolov8n.ms`（FP16 约 `6.15 MB`，已作为 M1/M2 固定基线通过 `.gitignore` 白名单随仓附带，macOS/Windows DevEco Studio 拉取即用）及随附元信息 `yolov8n.meta.json`（记录 SHA-256、输入排布 `NCHW`、`[1, 3, 640, 640]` / `[1, 84, 8400]` 张量规格与 `benchmark` 余弦相似度校验结果）。
    - **常用参数**：`--model`（名称 / `.pt` / `.onnx`）、`--output-name`、`--imgsz`、`--opset`、`--precision <fp16|fp32>`、`--input-format <NCHW|NHWC>`、`--mslite-version`、`--skip-verify`（详见 `--help`）。
 
 2. **手动分步命令参考**（导出静态输入 `640×640`、无内置 NMS 的 ONNX 后转换）：
@@ -76,7 +76,7 @@ converter_lite \
 ### 2.4 模型存放与开源合规说明
 
 - **放置路径**：将转换后的 `.ms` 文件放置于 `entry/src/main/resources/rawfile/models/`（如 `yolov8n.ms`、`vehicle_plate.ms`、`plate_rec.ms`）。
-- **二进制治理**：`.ms` 二进制模型不直接提交至 Git 文本历史，应通过版本化下载脚本或 Git LFS 管理，且单包内置模型须严控体积，禁止将 >30 MB 未量化大模型打入 HAP。
+- **二进制治理**：仅允许固定轻量基线模型（如 M1/M2 的 `yolov8n.ms`，6.15 MB）通过 `.gitignore` 白名单随仓附带以保证跨端开箱构建；后续 M3 高频迭代的自训模型仍禁止直接提交至普通 Git 历史，应通过版本化下载脚本或 Git LFS 管理，且单包内置模型须严控体积，禁止将 >30 MB 未量化大模型打入 HAP。
 - **开源许可证自查（若计划公开发布商用）**：
   - `HyperLPR3` 采用 **Apache-2.0** 协议，可商用；
   - Ultralytics（`yolov8` / `yolo11`）代码默认 **AGPL-3.0**，闭源商用建议替换为 Apache-2.0 的 **YOLOX-nano** 或 **PP-YOLOE-s** 同理微调；
