@@ -13,7 +13,7 @@
 - [ ] **T2.2 定位与车速联动服务 (`LocationService`)**
   - 集成 `@kit.LocationKit` 获取经纬度与瞬时车速。
   - 当车速 `< 3 km/h` 时自动将采样间隔从 `1200ms` 调整为 `4000ms`；按移动距离 `> 200m` 或 `>= 45s` 节流触发逆地理编码获取道路名称。
-- [ ] **T2.3 本地 RDB 仓储 (`CarPalRepository`)**
+- [ ] **T2.3 本地 RDB 仓储 (`CarPalRepository`)**（部分完成：已实现建表、幂等 upsert、历史查询、一键清空，并接入流水线落库；缩略图与淘汰待做，待真机验证）
   - 基于 `@kit.ArkData`（`relationalStore`）创建 `trips`、`vehicles`、`encounters` 三表与索引（遵循 `docs/02-design/03-database-schema.md`）。
   - 实现同行会话持久化、抓拍局部低清缩略图（`480px` / JPEG `70%`）以及 30 天/500 张自动淘汰。
 - [ ] **T2.4 同行记录表格与历史详情弹窗**

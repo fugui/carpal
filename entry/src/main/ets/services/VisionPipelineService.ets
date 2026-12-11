@@ -5,10 +5,12 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   DetectionResult,
   EncounterRecord,
+  VehicleCategory,
   VideoMetadataInfo,
   VideoPlaybackMode,
   VideoSourceType
 } from '../models/CarPalTypes';
+import { CarPalRepository } from '../data/CarPalRepository';
 import { CompanionTracker } from '../utils/CompanionTracker';
 import { VehicleTracker } from '../utils/VehicleTracker';
 import { selectTopKCandidates } from '../utils/VisionGeometry';
@@ -23,6 +25,8 @@ const TAG = 'CarPalVisionPipeline';
 const DEFAULT_MODEL_PATH = 'models/yolov8n.ms';
 const MAX_OCR_VEHICLES_PER_FRAME = 2;
 const MAX_OCR_CALLS_PER_FRAME = 2;
+/** 同一同行会话的 RDB 更新节流间隔 */
+const PERSIST_MIN_INTERVAL_MS = 2000;
 
 export type PipelineResultListener = (result: PipelineFrameResult) => void;
 export type PreviewPixelMapListener = (preview: image.PixelMap) => void;
@@ -44,6 +48,9 @@ export class VisionPipelineService {
   private ocrInitError: string = '';
 
   private companionTracker: CompanionTracker = new CompanionTracker();
+  private repository: CarPalRepository = new CarPalRepository();
+  private persistChain: Promise<void> = Promise.resolve();
+  private lastPersistAt: Map<number, number> = new Map<number, number>();
   private tracker: VehicleTracker = new VehicleTracker();
   private activeTripId: string = `trip_${Date.now()}`;
 
@@ -185,6 +192,7 @@ export class VisionPipelineService {
 
   clearSessionEncounters(): void {
     this.companionTracker.clear();
+    this.lastPersistAt.clear();
     this.tracker.reset();
   }
 
@@ -402,14 +410,46 @@ export class VisionPipelineService {
       if (!det.plateInfo) {
         continue;
       }
-      this.companionTracker.observe(
+      const observation = this.companionTracker.observe(
         det.plateInfo.plateNo,
         det.brandModel,
         timestamp,
         this.activeTripId,
         roadLabel
       );
+      const lastAt = this.lastPersistAt.get(observation.record.id) ?? -PERSIST_MIN_INTERVAL_MS;
+      if (observation.isNewSession || timestamp - lastAt >= PERSIST_MIN_INTERVAL_MS) {
+        this.lastPersistAt.set(observation.record.id, timestamp);
+        this.persistEncounter(observation.record, det.category);
+      }
     }
+  }
+
+  /** 串行异步落库（离线 RDB），失败仅记日志，不阻塞识别主流程 */
+  private persistEncounter(record: EncounterRecord, category: VehicleCategory): void {
+    const snapshot: EncounterRecord = {
+      id: record.id,
+      tripId: record.tripId,
+      plateNo: record.plateNo,
+      brandModel: record.brandModel,
+      firstSeenAt: record.firstSeenAt,
+      lastSeenAt: record.lastSeenAt,
+      durationSec: record.durationSec,
+      roadName: record.roadName,
+      latitude: record.latitude,
+      longitude: record.longitude,
+      snapshotPath: record.snapshotPath
+    };
+    this.persistChain = this.persistChain.then(async () => {
+      try {
+        if (!this.repository.isReady()) {
+          await this.repository.init(this.context);
+        }
+        await this.repository.upsertEncounter(snapshot, category);
+      } catch (err) {
+        hilog.warn(DOMAIN, TAG, 'RDB 落库失败: %{public}s', (err as Error).message);
+      }
+    });
   }
 
   private getSortedEncounters(): EncounterRecord[] {
