@@ -34,6 +34,16 @@ export interface PreparedPixelBuffer {
   scale: number;
 }
 
+/** 轻量紧凑 OCR 裁剪缓冲（仅做整数步长下采样、小幅补边与 LUT 对比度拉伸，放大交由原生 C++ pixelMap.scale 执行） */
+export interface CompactOcrCrop {
+  pixels: Uint8Array;
+  width: number;
+  height: number;
+  cropWidth: number;
+  cropHeight: number;
+  recommendedScale: number;
+}
+
 interface ColorGridInfo {
   gridW: number;
   gridH: number;
@@ -658,6 +668,108 @@ export function prepareOcrRgbaBuffer(
     cropWidth: cropW,
     cropHeight: cropH,
     scale: scale
+  };
+}
+
+/**
+ * 从 BGRA_8888 整帧中提取紧凑型 RGBA_8888 裁剪图（仅对超限大图按整数步长抽样并补齐安全留白/长宽比），
+ * 随后配合 2%~98% LUT 对比度拉伸并给出 recommendedScale，交由原生 C++ ImageKit.scale() 放大。
+ */
+export function extractCompactOcrRgba(
+  bgraPixels: Uint8Array,
+  frameWidth: number,
+  frameHeight: number,
+  cropBox: BoundingBox,
+  maxRawSide: number = 320,
+  padPx: number = 10,
+  targetMinW: number = 320,
+  targetMinH: number = 130,
+  maxOutSide: number = 960,
+  enhanceContrast: boolean = true
+): CompactOcrCrop | null {
+  if (frameWidth <= 0 || frameHeight <= 0 || bgraPixels.length < frameWidth * frameHeight * 4) {
+    return null;
+  }
+
+  const clamped = clampBoundingBox(cropBox, frameWidth, frameHeight);
+  const cropX = Math.floor(clamped.left);
+  const cropY = Math.floor(clamped.top);
+  const cropW = Math.floor(clamped.right) - cropX;
+  const cropH = Math.floor(clamped.bottom) - cropY;
+  if (cropW < 16 || cropH < 8) {
+    return null;
+  }
+
+  const safeMaxRaw = Math.max(64, maxRawSide);
+  const step = Math.max(1, Math.ceil(cropW / safeMaxRaw), Math.ceil(cropH / safeMaxRaw));
+  const contentW = Math.max(1, Math.floor(cropW / step));
+  const contentH = Math.max(1, Math.floor(cropH / step));
+
+  const safePad = Math.max(0, Math.round(padPx));
+  let canvasW = contentW + safePad * 2;
+  let canvasH = contentH + safePad * 2;
+
+  const maxCompactAspect = 6.5;
+  if (canvasW / Math.max(1, canvasH) > maxCompactAspect) {
+    canvasH = Math.ceil(canvasW / maxCompactAspect);
+  }
+  if (canvasH / Math.max(1, canvasW) > maxCompactAspect) {
+    canvasW = Math.ceil(canvasH / maxCompactAspect);
+  }
+
+  const offsetX = Math.max(0, Math.floor((canvasW - contentW) / 2));
+  const offsetY = Math.max(0, Math.floor((canvasH - contentH) / 2));
+
+  const outPixels = new Uint8Array(canvasW * canvasH * 4);
+  for (let i = 0; i < outPixels.length; i += 4) {
+    outPixels[i] = 128;
+    outPixels[i + 1] = 128;
+    outPixels[i + 2] = 128;
+    outPixels[i + 3] = 255;
+  }
+
+  const frameStride = frameWidth * 4;
+  for (let dy = 0; dy < contentH; dy++) {
+    const sy = Math.min(frameHeight - 1, cropY + dy * step);
+    const srcRow = sy * frameStride;
+    const dstRow = ((offsetY + dy) * canvasW + offsetX) * 4;
+    for (let dx = 0; dx < contentW; dx++) {
+      const sx = Math.min(frameWidth - 1, cropX + dx * step);
+      const sp = srcRow + sx * 4;
+      const dp = dstRow + dx * 4;
+      outPixels[dp] = bgraPixels[sp + 2];
+      outPixels[dp + 1] = bgraPixels[sp + 1];
+      outPixels[dp + 2] = bgraPixels[sp];
+      outPixels[dp + 3] = 255;
+    }
+  }
+
+  if (enhanceContrast) {
+    applyContrastStretchInPlace(outPixels, canvasW, offsetX, offsetY, contentW, contentH);
+  }
+
+  const safeTargetW = Math.max(MIN_CORE_VISION_WIDTH, targetMinW);
+  const safeTargetH = Math.max(MIN_CORE_VISION_HEIGHT, targetMinH);
+  const safeMaxOut = Math.min(MAX_CORE_VISION_SIDE, Math.max(safeTargetW, safeTargetH, maxOutSide));
+
+  const desiredScale = Math.max(
+    1.0,
+    safeTargetW / Math.max(1, canvasW),
+    safeTargetH / Math.max(1, canvasH)
+  );
+  const maxAllowedScale = Math.max(
+    1.0,
+    Math.min(safeMaxOut / Math.max(1, canvasW), safeMaxOut / Math.max(1, canvasH))
+  );
+  const recommendedScale = clampValue(desiredScale, 1.0, maxAllowedScale);
+
+  return {
+    pixels: outPixels,
+    width: canvasW,
+    height: canvasH,
+    cropWidth: cropW,
+    cropHeight: cropH,
+    recommendedScale: recommendedScale
   };
 }
 

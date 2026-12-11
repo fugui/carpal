@@ -1,6 +1,7 @@
 import { describe, it, expect } from '@ohos/hypium';
 import { DetectionResult, PlateType, VehicleCategory } from '../main/ets/models/CarPalTypes';
 import {
+  extractCompactOcrRgba,
   locatePlateRoiInBgra,
   OcrImagePrepOptions,
   prepareOcrRgbaBuffer
@@ -265,6 +266,72 @@ export default function ocrAndTrackerTest(): void {
       expect(matched).assertEqual('粤B967MF');
       const diffProv = findFuzzyEncounterKey(['粤B967MF'], lastSeenMap, '京B967MF', 2500, 20000);
       expect(diffProv).assertNull();
+    });
+
+    it('extract_compact_ocr_rgba_caps_js_size_and_computes_native_scale', 0, () => {
+      const frameW = 960;
+      const frameH = 540;
+      const bgra = new Uint8Array(frameW * frameH * 4);
+      for (let i = 0; i < bgra.length; i += 4) {
+        bgra[i] = 40;
+        bgra[i + 1] = 80;
+        bgra[i + 2] = 160;
+        bgra[i + 3] = 255;
+      }
+      for (let y = 200; y < 230; y++) {
+        for (let x = 300; x < 420; x += 4) {
+          const idx = (y * frameW + x) * 4;
+          bgra[idx] = 90;
+          bgra[idx + 1] = 150;
+          bgra[idx + 2] = 210;
+        }
+      }
+
+      // 1. 小车牌 ROI：保持紧凑尺寸并计算 >= 120px 的原生放大倍率
+      const smallCompact = extractCompactOcrRgba(
+        bgra,
+        frameW,
+        frameH,
+        { left: 290, top: 195, right: 430, bottom: 235 },
+        320,
+        10,
+        320,
+        130,
+        960,
+        true
+      );
+      expect(smallCompact !== null).assertTrue();
+      if (smallCompact !== null) {
+        expect(smallCompact.width).assertEqual(160);
+        expect(smallCompact.height).assertEqual(60);
+        expect(smallCompact.width * smallCompact.recommendedScale >= 300).assertTrue();
+        expect(smallCompact.height * smallCompact.recommendedScale >= 120).assertTrue();
+        // 校验 BGRA -> RGBA 转换
+        const centerIdx =
+          (Math.floor(smallCompact.height / 2) * smallCompact.width +
+            Math.floor(smallCompact.width / 2)) *
+          4;
+        expect(smallCompact.pixels[centerIdx] > smallCompact.pixels[centerIdx + 2]).assertTrue();
+      }
+
+      // 2. 超大裁剪框：按整数步长降采样至 <= 320 像素边长
+      const largeCompact = extractCompactOcrRgba(
+        bgra,
+        frameW,
+        frameH,
+        { left: 10, top: 10, right: 950, bottom: 520 },
+        320,
+        8,
+        320,
+        130,
+        960,
+        true
+      );
+      expect(largeCompact !== null).assertTrue();
+      if (largeCompact !== null) {
+        expect(largeCompact.width <= 340).assertTrue();
+        expect(largeCompact.height <= 340).assertTrue();
+      }
     });
   });
 }

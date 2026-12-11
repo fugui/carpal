@@ -56,6 +56,52 @@ export function decodeFloat16ToFloat32(buffer: ArrayBuffer): Float32Array {
 }
 
 /**
+ * 将 Float32Array 编码为 IEEE-754 半精度浮点（FP16）Uint16Array，用于适配 NPU/FP16 模型输入张量。
+ */
+export function encodeFloat32ToFloat16(input: Float32Array): Uint16Array {
+  const count = input.length;
+  const out = new Uint16Array(count);
+
+  for (let i = 0; i < count; i++) {
+    const val = input[i];
+    if (Number.isNaN(val)) {
+      out[i] = 0x7e00;
+      continue;
+    }
+    const signBit = val < 0 || Object.is(val, -0) ? 0x8000 : 0;
+    const absVal = Math.abs(val);
+    if (absVal === 0) {
+      out[i] = signBit;
+      continue;
+    }
+    if (!Number.isFinite(absVal) || absVal >= 65504) {
+      out[i] = signBit | 0x7c00;
+      continue;
+    }
+
+    const exp = Math.floor(Math.log2(absVal));
+    if (exp < -14) {
+      const subMantissa = Math.round(absVal * Math.pow(2, 24));
+      out[i] = signBit | Math.min(1023, Math.max(0, subMantissa));
+    } else {
+      let biasedExp = exp + 15;
+      let mantissa = Math.round((absVal / Math.pow(2, exp) - 1) * 1024);
+      if (mantissa >= 1024) {
+        mantissa = 0;
+        biasedExp += 1;
+      }
+      if (biasedExp >= 31) {
+        out[i] = signBit | 0x7c00;
+      } else {
+        out[i] = signBit | (biasedExp << 10) | (mantissa & 0x03ff);
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
  * 根据输出张量形状与原始字节长度自动区分 FP16 / FP32 并返回 Float32Array。
  */
 export function decodeYoloOutputBuffer(buffer: ArrayBuffer, outputShape: number[]): Float32Array {

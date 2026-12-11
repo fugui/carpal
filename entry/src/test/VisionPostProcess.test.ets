@@ -15,6 +15,7 @@ import {
   decodeFloat16ToFloat32,
   decodeYoloOutput,
   decodeYoloOutputBuffer,
+  encodeFloat32ToFloat16,
   mapClassIdToVehicleCategory
 } from '../main/ets/utils/YoloPostProcessor';
 
@@ -349,6 +350,20 @@ export default function visionPostProcessTest(): void {
       garbage[(4 + 2) * numAnchors + 0] = 12.5;
       const garbageDiag = analyzeYoloOutput(garbage, [1, numChannels, numAnchors], false);
       expect(garbageDiag.isDegenerate).assertTrue();
+    });
+
+    it('encode_float32_to_float16_roundtrips_normalized_tensor_values', 0, () => {
+      const input = new Float32Array([0.0, 0.5, 1.0, -1.5, 114.0 / 255.0, 0.0001]);
+      const fp16 = encodeFloat32ToFloat16(input);
+      const decoded = decodeFloat16ToFloat32(fp16.buffer);
+
+      expect(decoded.length).assertEqual(input.length);
+      expect(Math.abs(decoded[0] - 0.0) < 0.0001).assertTrue();
+      expect(Math.abs(decoded[1] - 0.5) < 0.0001).assertTrue();
+      expect(Math.abs(decoded[2] - 1.0) < 0.0001).assertTrue();
+      expect(Math.abs(decoded[3] + 1.5) < 0.0001).assertTrue();
+      expect(Math.abs(decoded[4] - 114.0 / 255.0) < 0.001).assertTrue();
+      expect(Math.abs(decoded[5] - 0.0001) < 0.0001).assertTrue();
     });
   });
 }

@@ -9,7 +9,6 @@ import {
   VideoPlaybackMode,
   VideoSourceType
 } from '../models/CarPalTypes';
-import { downsampleBgraForPreview } from '../utils/OcrImagePreprocessor';
 import { findFuzzyEncounterKey, VehicleTracker } from '../utils/VehicleTracker';
 import { selectTopKCandidates } from '../utils/VisionGeometry';
 import { CameraService } from './CameraService';
@@ -21,10 +20,9 @@ import { VideoFileFrameSource } from './VideoFileFrameSource';
 const DOMAIN = 0x0001;
 const TAG = 'CarPalVisionPipeline';
 const DEFAULT_MODEL_PATH = 'models/yolov8n.ms';
-const MAX_OCR_VEHICLES_PER_FRAME = 4;
-const MIN_OCR_VEHICLE_WIDTH_PX = 68;
-const MIN_OCR_VEHICLE_HEIGHT_PX = 40;
+const MAX_OCR_VEHICLES_PER_FRAME = 2;
 const FUZZY_ENCOUNTER_WINDOW_MS = 20000;
+const PREVIEW_MAX_WIDTH_PX = 960;
 
 export type PipelineResultListener = (result: PipelineFrameResult) => void;
 export type PreviewPixelMapListener = (preview: image.PixelMap) => void;
@@ -207,9 +205,11 @@ export class VisionPipelineService {
     const frameW = imgInfo.size.width;
     const frameH = imgInfo.size.height;
 
+    const readStartMs = Date.now();
     const bgraPixels = await this.readFrameBgraPixels(pixelMap, frameW, frameH);
+    const readMs = Date.now() - readStartMs;
 
-    // 本地录像模式下通过抽样轻量预览图给 UI（由 UI 接管并释放旧帧）
+    // 本地录像模式下通过原生 C++ ImageKit.scale 快速生成轻量预览图给 UI（由 UI 接管并释放旧帧）
     if (sourceType === 'VIDEO_FILE' && this.previewPixelMapListener && bgraPixels) {
       const previewCopy = await this.createPreviewFromBgra(bgraPixels, frameW, frameH);
       if (previewCopy) {
@@ -219,7 +219,9 @@ export class VisionPipelineService {
 
     let detections: DetectionResult[] = [];
     let frameStatusMessage = this.modelStatusMessage;
+    let detMs = 0;
     if (this.detector.isReady()) {
+      const detStartMs = Date.now();
       try {
         detections = bgraPixels
           ? await this.detector.detectFromBgra(bgraPixels, frameW, frameH, imgInfo.pixelFormat)
@@ -231,14 +233,17 @@ export class VisionPipelineService {
         frameStatusMessage = `推理异常(${this.detector.getBackendLabel()}): ${err.message}`;
         hilog.warn(DOMAIN, TAG, '模型推理异常 code=%{public}d msg=%{public}s', err.code, err.message);
       }
+      detMs = Date.now() - detStartMs;
     }
 
+    let ocrMs = 0;
     if (detections.length > 0) {
       this.tracker.updateDetections(detections, timestamp);
 
       if (!this.ocrAvailable) {
         frameStatusMessage = `${frameStatusMessage} | OCR未就绪(${this.ocrInitError})`;
       } else if (bgraPixels) {
+        const ocrStartMs = Date.now();
         const prioritizedCandidates = this.pickOcrTargets(detections, frameW, frameH, timestamp);
         let firstMatchedPlate = '';
         let firstSourceTag = '';
@@ -247,11 +252,15 @@ export class VisionPipelineService {
 
         for (let i = 0; i < prioritizedCandidates.length; i++) {
           const target = prioritizedCandidates[i];
+          const boxWidth = target.boundingBox.right - target.boundingBox.left;
+          const allowTailFallback = boxWidth >= frameW * 0.16;
           const ocrOutcome: VehicleOcrRunResult = await this.ocrEngine.recognizeVehicleFromBgra(
+            pixelMap,
             bgraPixels,
             frameW,
             frameH,
-            target.boundingBox
+            target.boundingBox,
+            allowTailFallback
           );
           if (ocrOutcome.cropDesc) {
             lastCropInfo = ocrOutcome.cropDesc;
@@ -280,6 +289,7 @@ export class VisionPipelineService {
             firstRawOcrSnippet = ocrOutcome.rawLines.join(' ').slice(0, 24);
           }
         }
+        ocrMs = Date.now() - ocrStartMs;
 
         // 将跨帧已确认的车牌/车型回填到当前帧全部被跟踪车辆
         this.tracker.applyTrackInfo(detections);
@@ -311,6 +321,7 @@ export class VisionPipelineService {
 
     this.updateEncounterRecords(detections, timestamp, sourceType);
     const latencyMs = Date.now() - startMs;
+    frameStatusMessage = `${frameStatusMessage} | 读${readMs}+检${detMs}+OCR${ocrMs}ms`;
 
     if (this.resultListener) {
       this.resultListener({
@@ -332,13 +343,15 @@ export class VisionPipelineService {
     frameH: number,
     timestamp: number
   ): DetectionResult[] {
+    const minOcrW = Math.max(72, Math.round(frameW * 0.07));
+    const minOcrH = Math.max(44, Math.round(frameH * 0.068));
     const readableVehicles = selectTopKCandidates(
       detections,
       frameW,
       frameH,
       10,
-      MIN_OCR_VEHICLE_WIDTH_PX,
-      MIN_OCR_VEHICLE_HEIGHT_PX
+      minOcrW,
+      minOcrH
     );
 
     const unconfirmed: DetectionResult[] = [];
@@ -479,21 +492,29 @@ export class VisionPipelineService {
     width: number,
     height: number
   ): Promise<image.PixelMap | null> {
-    const downsampled = downsampleBgraForPreview(bgraPixels, width, height, 960);
-    if (!downsampled) {
+    if (width <= 0 || height <= 0) {
       return null;
     }
     try {
-      const previewBuffer = downsampled.pixels.buffer.slice(
-        downsampled.pixels.byteOffset,
-        downsampled.pixels.byteOffset + downsampled.pixels.byteLength
+      const previewBuffer = bgraPixels.buffer.slice(
+        bgraPixels.byteOffset,
+        bgraPixels.byteOffset + width * height * 4
       );
-      return await image.createPixelMap(previewBuffer, {
-        editable: false,
+      const preview = await image.createPixelMap(previewBuffer, {
+        editable: width > PREVIEW_MAX_WIDTH_PX,
         srcPixelFormat: image.PixelMapFormat.BGRA_8888,
         pixelFormat: image.PixelMapFormat.BGRA_8888,
-        size: { width: downsampled.width, height: downsampled.height }
+        size: { width: width, height: height }
       });
+      if (width > PREVIEW_MAX_WIDTH_PX) {
+        const ratio = PREVIEW_MAX_WIDTH_PX / width;
+        try {
+          await preview.scale(ratio, ratio);
+        } catch (_scaleErr) {
+          // 忽略预览缩放异常，保留原始尺寸展示
+        }
+      }
+      return preview;
     } catch (_err) {
       return null;
     }

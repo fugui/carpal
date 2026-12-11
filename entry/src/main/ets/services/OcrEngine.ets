@@ -12,9 +12,9 @@ import {
 import { matchBrandModel } from '../utils/BrandMatcher';
 import { parseLicensePlate } from '../utils/LicensePlateParser';
 import {
-  locatePlateRoiInBgra,
-  OcrImagePrepOptions,
-  prepareOcrRgbaBuffer
+  CompactOcrCrop,
+  extractCompactOcrRgba,
+  locatePlateRoiInBgra
 } from '../utils/OcrImagePreprocessor';
 import { clampBoundingBox, computeTailCropBox } from '../utils/VisionGeometry';
 import { IOcrEngine } from './ServiceContracts';
@@ -25,6 +25,7 @@ const MIN_CROP_SIZE_PX = 24;
 const MIN_OCR_SIDE_PX = 160;
 const MAX_OCR_SIDE_PX = 1280;
 const CORE_VISION_MIN_SIDE_PX = 100;
+const MAX_NATIVE_OCR_SIDE_PX = 960;
 
 /** 单辆车双阶段 OCR 识别结果 */
 export interface VehicleOcrRunResult {
@@ -34,29 +35,10 @@ export interface VehicleOcrRunResult {
   cropDesc: string;
 }
 
-const ROI_PREP_OPTIONS: OcrImagePrepOptions = {
-  targetMinContentWidth: 360,
-  targetMinContentHeight: 110,
-  maxScale: 4.0,
-  maxOutputSide: 960,
-  minCanvasWidth: 180,
-  minCanvasHeight: 120,
-  borderPadPx: 20,
-  enhanceContrast: true,
-  sharpenStrength: 0.30
-};
-
-const TAIL_PREP_OPTIONS: OcrImagePrepOptions = {
-  targetMinContentWidth: 360,
-  targetMinContentHeight: 260,
-  maxScale: 3.5,
-  maxOutputSide: 1280,
-  minCanvasWidth: 180,
-  minCanvasHeight: 140,
-  borderPadPx: 16,
-  enhanceContrast: true,
-  sharpenStrength: 0.25
-};
+interface NativeTailOcrResult {
+  lines: string[];
+  cropDesc: string;
+}
 
 /**
  * 端侧离线 OCR 与结构化车辆信息提取引擎（M1 基于 CoreVisionKit）。
@@ -148,15 +130,17 @@ export class OcrEngine implements IOcrEngine {
   }
 
   /**
-   * 双阶段车牌识别（直接复用整帧 BGRA 缓冲）：
-   * - 阶段 A：在车尾区域通过车牌底色聚类精裁并对比度增强，命中合法车牌即刻返回；
-   * - 阶段 B：未命中时对完整车尾区域执行放大+对比度增强兜底识别。
+   * 双阶段车牌识别（JS 仅处理极小 ROI 缓冲，放大与大车尾兜底全部下沉原生 C++ ImageKit）：
+   * - 阶段 A：在车尾区域定位车牌底色 ROI，提取紧凑缓冲后由原生 C++ scale 放大识别，命中即刻返回；
+   * - 阶段 B：仅在未命中 ROI 或大框近景允许兜底时，直接调用原生 C++ readPixels + scale 识别车尾区域。
    */
   async recognizeVehicleFromBgra(
+    framePixelMap: image.PixelMap,
     bgraPixels: Uint8Array,
     frameW: number,
     frameH: number,
-    vehicleBox: BoundingBox
+    vehicleBox: BoundingBox,
+    allowTailFallback: boolean = true
   ): Promise<VehicleOcrRunResult> {
     const tailBox = computeTailCropBox(vehicleBox, frameW, frameH, 0.35, 24);
     if (!tailBox) {
@@ -172,24 +156,27 @@ export class OcrEngine implements IOcrEngine {
     let bestMeta: OcrVehicleMeta = {};
     let sourceTag = '';
     let cropDesc = '';
+    let ranRoiOcr = false;
 
-    // 阶段 A：车牌颜色 ROI 精裁增强
+    // 阶段 A：车牌颜色 ROI 精裁（JS 仅拷贝极小区域 + LUT 对比度拉伸，缩放走原生 C++ scale）
     const roiCandidate = locatePlateRoiInBgra(bgraPixels, frameW, frameH, tailBox);
     if (roiCandidate) {
-      const roiPrepared = prepareOcrRgbaBuffer(
+      const compactCrop = extractCompactOcrRgba(
         bgraPixels,
         frameW,
         frameH,
         roiCandidate.box,
-        ROI_PREP_OPTIONS
+        320,
+        10,
+        320,
+        130,
+        MAX_NATIVE_OCR_SIDE_PX,
+        true
       );
-      if (roiPrepared) {
-        cropDesc = `${roiPrepared.cropWidth}x${roiPrepared.cropHeight}->${roiPrepared.width}x${roiPrepared.height}`;
-        const roiLines = await this.recognizeRgbaBuffer(
-          roiPrepared.pixels,
-          roiPrepared.width,
-          roiPrepared.height
-        );
+      if (compactCrop) {
+        ranRoiOcr = true;
+        cropDesc = `${compactCrop.cropWidth}x${compactCrop.cropHeight}->x${compactCrop.recommendedScale.toFixed(1)}`;
+        const roiLines = await this.recognizeCompactCrop(compactCrop);
         for (let i = 0; i < roiLines.length; i++) {
           mergedLines.push(roiLines[i]);
         }
@@ -210,21 +197,21 @@ export class OcrEngine implements IOcrEngine {
       }
     }
 
-    // 阶段 B：车尾全区域安全放大+对比度增强兜底
-    const tailPrepared = prepareOcrRgbaBuffer(
-      bgraPixels,
-      frameW,
-      frameH,
-      tailBox,
-      TAIL_PREP_OPTIONS
-    );
-    if (tailPrepared) {
-      cropDesc = `${tailPrepared.cropWidth}x${tailPrepared.cropHeight}->${tailPrepared.width}x${tailPrepared.height}`;
-      const tailLines = await this.recognizeRgbaBuffer(
-        tailPrepared.pixels,
-        tailPrepared.width,
-        tailPrepared.height
-      );
+    // 若阶段 A 已执行 ROI OCR 却未识别出车牌，中远景小车跳过车尾二次 OCR 避免成倍拖慢帧率
+    if (ranRoiOcr && !allowTailFallback) {
+      return {
+        meta: bestMeta,
+        rawLines: mergedLines,
+        sourceTag: sourceTag,
+        cropDesc: cropDesc
+      };
+    }
+
+    // 阶段 B：大车尾或未命中 ROI 时走原生 C++ 裁剪 + 原生 C++ scale（零 JS 大图像素循环）
+    const tailResult = await this.cropTailWithNativeScale(framePixelMap, tailBox, frameW, frameH);
+    if (tailResult) {
+      cropDesc = tailResult.cropDesc;
+      const tailLines = tailResult.lines;
       for (let i = 0; i < tailLines.length; i++) {
         mergedLines.push(tailLines[i]);
       }
@@ -255,37 +242,116 @@ export class OcrEngine implements IOcrEngine {
     };
   }
 
-  private async recognizeRgbaBuffer(
-    rgbaPixels: Uint8Array,
-    width: number,
-    height: number
-  ): Promise<string[]> {
+  private async recognizeCompactCrop(compactCrop: CompactOcrCrop): Promise<string[]> {
     let pixelMap: image.PixelMap | null = null;
     try {
       const options: image.InitializationOptions = {
-        editable: false,
+        editable: true,
         srcPixelFormat: image.PixelMapFormat.RGBA_8888,
         pixelFormat: image.PixelMapFormat.RGBA_8888,
         size: {
-          width: width,
-          height: height
+          width: compactCrop.width,
+          height: compactCrop.height
         }
       };
-      const bufferCopy = rgbaPixels.buffer.slice(
-        rgbaPixels.byteOffset,
-        rgbaPixels.byteOffset + rgbaPixels.byteLength
+      const bufferCopy = compactCrop.pixels.buffer.slice(
+        compactCrop.pixels.byteOffset,
+        compactCrop.pixels.byteOffset + compactCrop.pixels.byteLength
       );
       pixelMap = await image.createPixelMap(bufferCopy, options);
+      if (compactCrop.recommendedScale > 1.05) {
+        try {
+          await pixelMap.scale(compactCrop.recommendedScale, compactCrop.recommendedScale);
+        } catch (_scaleErr) {
+          // 忽略原生缩放异常，保留紧凑尺寸继续识别
+        }
+      }
       return await this.recognizeCrop(pixelMap);
     } catch (error) {
       const err = error as BusinessError;
-      this.lastError = `prep(${err.code},${width}x${height}):${err.message}`;
-      hilog.warn(DOMAIN, TAG, '构建 OCR 增强图失败 code=%{public}d msg=%{public}s', err.code, err.message);
+      this.lastError = `prep(${err.code},${compactCrop.width}x${compactCrop.height}):${err.message}`;
+      hilog.warn(DOMAIN, TAG, '构建 ROI OCR 图失败 code=%{public}d msg=%{public}s', err.code, err.message);
       return [];
     } finally {
       if (pixelMap) {
         try {
           await pixelMap.release();
+        } catch (_ignore) {
+          // 忽略释放异常
+        }
+      }
+    }
+  }
+
+  private async cropTailWithNativeScale(
+    framePixelMap: image.PixelMap,
+    tailBox: BoundingBox,
+    frameW: number,
+    frameH: number
+  ): Promise<NativeTailOcrResult | null> {
+    let safeBox = clampBoundingBox(tailBox, frameW, frameH);
+    let boxW = Math.floor(safeBox.right) - Math.floor(safeBox.left);
+    let boxH = Math.floor(safeBox.bottom) - Math.floor(safeBox.top);
+    if (boxW < MIN_CROP_SIZE_PX || boxH < MIN_CROP_SIZE_PX) {
+      return null;
+    }
+
+    // 避免极端宽扁车尾（长宽比 > 6.0）在原生缩放后触发 CoreVisionKit 长宽比限制
+    if (boxW / Math.max(1, boxH) > 6.0) {
+      const targetMinH = Math.ceil(boxW / 6.0);
+      const extraH = Math.max(0, targetMinH - boxH);
+      safeBox = clampBoundingBox(
+        {
+          left: safeBox.left,
+          top: safeBox.top - Math.ceil(extraH * 0.6),
+          right: safeBox.right,
+          bottom: safeBox.bottom + Math.floor(extraH * 0.4)
+        },
+        frameW,
+        frameH
+      );
+      boxW = Math.floor(safeBox.right) - Math.floor(safeBox.left);
+      boxH = Math.floor(safeBox.bottom) - Math.floor(safeBox.top);
+    }
+
+    let cropPixelMap: image.PixelMap | null = null;
+    try {
+      cropPixelMap = await this.cropPixelMapSafely(framePixelMap, safeBox);
+      if (!cropPixelMap) {
+        return null;
+      }
+      const info = await cropPixelMap.getImageInfo();
+      const curW = info.size.width;
+      const curH = info.size.height;
+      // 若原始车尾过大（>960px）用原生 C++ 降采样至 960px 内，加速 CoreVisionKit 推理
+      if (curW > MAX_NATIVE_OCR_SIDE_PX || curH > MAX_NATIVE_OCR_SIDE_PX) {
+        const downScale = Math.min(
+          MAX_NATIVE_OCR_SIDE_PX / curW,
+          MAX_NATIVE_OCR_SIDE_PX / curH
+        );
+        if (downScale < 0.98) {
+          try {
+            await cropPixelMap.scale(downScale, downScale);
+          } catch (_ignore) {
+            // 忽略降采样异常
+          }
+        }
+      }
+      const finalInfo = await cropPixelMap.getImageInfo();
+      const desc = `${boxW}x${boxH}->${finalInfo.size.width}x${finalInfo.size.height}`;
+      const lines = await this.recognizeCrop(cropPixelMap);
+      return {
+        lines: lines,
+        cropDesc: desc
+      };
+    } catch (error) {
+      const err = error as BusinessError;
+      hilog.warn(DOMAIN, TAG, '原生车尾裁剪 OCR 异常 code=%{public}d msg=%{public}s', err.code, err.message);
+      return null;
+    } finally {
+      if (cropPixelMap) {
+        try {
+          await cropPixelMap.release();
         } catch (_ignore) {
           // 忽略释放异常
         }

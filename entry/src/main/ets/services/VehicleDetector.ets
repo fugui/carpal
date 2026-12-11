@@ -9,6 +9,7 @@ import {
   analyzeYoloOutput,
   decodeYoloOutput,
   decodeYoloOutputBuffer,
+  encodeFloat32ToFloat16,
   YoloOutputDiagnostics
 } from '../utils/YoloPostProcessor';
 import { IVehicleDetector } from './ServiceContracts';
@@ -33,10 +34,12 @@ export class VehicleDetector implements IVehicleDetector {
   private inputWidth: number = DEFAULT_INPUT_SIZE;
   private inputHeight: number = DEFAULT_INPUT_SIZE;
   private isNhwc: boolean = false;
+  private inputExpectsFp16: boolean = false;
   private isJointModel: boolean = false;
   private backendLabel: string = '未加载';
   private loadedModelPath: string = '';
   private usingNnrt: boolean = false;
+  private nnrtDeviceInfo: string = '';
   private nnrtFallbackReason: string = '';
   private lastDiagnosticSummary: string = '模型未初始化';
 
@@ -70,28 +73,35 @@ export class VehicleDetector implements IVehicleDetector {
     let loadedModel: mindSporeLite.Model | undefined = undefined;
 
     if (preferNnrt) {
-      try {
-        const nnrtContext = this.buildNnrtContext();
-        loadedModel = await mindSporeLite.loadModelFromBuffer(modelBuffer, nnrtContext);
-        this.backendLabel = 'NNRt/NPU';
-        this.usingNnrt = true;
-      } catch (nnrtError) {
-        const err = nnrtError as BusinessError;
-        hilog.warn(
-          DOMAIN,
-          TAG,
-          'NNRt 加载失败，自动回退 CPU 推理 code=%{public}d msg=%{public}s',
-          err.code,
-          err.message
-        );
+      const nnrtContext = this.buildNnrtContext();
+      if (nnrtContext) {
+        try {
+          loadedModel = await mindSporeLite.loadModelFromBuffer(modelBuffer, nnrtContext);
+          this.backendLabel = `NNRt/${this.nnrtDeviceInfo}`;
+          this.usingNnrt = true;
+        } catch (nnrtError) {
+          const err = nnrtError as BusinessError;
+          hilog.warn(
+            DOMAIN,
+            TAG,
+            'NNRt 加载失败，自动回退 CPU 推理 code=%{public}d msg=%{public}s',
+            err.code,
+            err.message
+          );
+          loadedModel = await this.loadCpuModelFromBuffer(modelBuffer);
+          this.backendLabel = 'CPU-FP16(回退)';
+          this.usingNnrt = false;
+          this.nnrtFallbackReason = `load(${err.code})`;
+        }
+      } else {
         loadedModel = await this.loadCpuModelFromBuffer(modelBuffer);
-        this.backendLabel = 'CPU(回退)';
+        this.backendLabel = 'CPU-FP16(回退)';
         this.usingNnrt = false;
-        this.nnrtFallbackReason = `${err.code}`;
+        this.nnrtFallbackReason = '无NNRt设备';
       }
     } else {
       loadedModel = await this.loadCpuModelFromBuffer(modelBuffer);
-      this.backendLabel = 'CPU';
+      this.backendLabel = 'CPU-FP16';
       this.usingNnrt = false;
     }
 
@@ -212,13 +222,12 @@ export class VehicleDetector implements IVehicleDetector {
     const diag = runResult.diagnostics;
     const maxScorePct = Math.round(diag.maxVehicleScore * 100);
     const suffix = diag.isDegenerate ? ` (${diag.reason})` : '';
-    const fallbackNote =
-      runResult.detections.length === 0 && this.nnrtFallbackReason
-        ? ` (回退:${this.nnrtFallbackReason})`
-        : '';
+    const fallbackNote = this.nnrtFallbackReason
+      ? ` [回退:${this.nnrtFallbackReason}]`
+      : '';
     this.lastDiagnosticSummary =
       `[${this.backendLabel}] 帧${srcWidth}x${srcHeight}(fmt=${pixelFormat}) ` +
-      `检出${runResult.detections.length}车 车类最高${maxScorePct}%${suffix}${fallbackNote}`;
+      `检出${runResult.detections.length}车 最高${maxScorePct}%${suffix}${fallbackNote}`;
 
     return runResult.detections;
   }
@@ -251,7 +260,12 @@ export class VehicleDetector implements IVehicleDetector {
       };
     }
 
-    inputs[0].setData(prepared.data.buffer);
+    if (this.inputExpectsFp16) {
+      const fp16Input = encodeFloat32ToFloat16(prepared.data);
+      inputs[0].setData(fp16Input.buffer);
+    } else {
+      inputs[0].setData(prepared.data.buffer);
+    }
     const outputs = await this.model.predict(inputs);
     if (!outputs || outputs.length === 0) {
       return {
@@ -295,7 +309,7 @@ export class VehicleDetector implements IVehicleDetector {
     const cpuModel = await this.loadCpuModelFromBuffer(modelBuffer);
     this.model = cpuModel;
     this.usingNnrt = false;
-    this.backendLabel = 'CPU(自动回退)';
+    this.backendLabel = 'CPU-FP16(自动回退)';
     this.nnrtFallbackReason = reason.slice(0, 24);
     this.inspectInputShape(cpuModel);
   }
@@ -329,17 +343,39 @@ export class VehicleDetector implements IVehicleDetector {
     }
   }
 
-  private buildNnrtContext(): mindSporeLite.Context {
+  private buildNnrtContext(): mindSporeLite.Context | null {
+    const devices = mindSporeLite.getAllNNRTDeviceDescriptions();
+    if (!devices || devices.length === 0) {
+      this.nnrtDeviceInfo = '无NPU设备';
+      return null;
+    }
+
+    let selectedDevice: mindSporeLite.NNRTDeviceDescription = devices[0];
+    let foundAccelerator = false;
+    for (let i = 0; i < devices.length; i++) {
+      if (devices[i].deviceType() === mindSporeLite.NNRTDeviceType.NNRTDEVICE_ACCELERATOR) {
+        selectedDevice = devices[i];
+        foundAccelerator = true;
+        break;
+      }
+    }
+
+    const devId = selectedDevice.deviceID();
+    this.nnrtDeviceInfo = foundAccelerator
+      ? `NPU#${devId.toString()}`
+      : `NNRt#${devId.toString()}`;
+
     const msContext: mindSporeLite.Context = {};
     msContext.target = ['nnrt', 'cpu'];
-    msContext.nnrt = {};
-    const devices = mindSporeLite.getAllNNRTDeviceDescriptions();
-    if (devices && devices.length > 0) {
-      msContext.nnrt.deviceID = devices[0].deviceID();
-    }
+    msContext.nnrt = {
+      deviceID: devId,
+      performanceMode: mindSporeLite.PerformanceMode.PERFORMANCE_HIGH,
+      priority: mindSporeLite.Priority.PRIORITY_HIGH
+    };
     msContext.cpu = {
       threadNum: 2,
-      threadAffinityMode: mindSporeLite.ThreadAffinityMode.NO_AFFINITIES
+      threadAffinityMode: mindSporeLite.ThreadAffinityMode.NO_AFFINITIES,
+      precisionMode: 'preferred_fp16'
     };
     return msContext;
   }
@@ -349,7 +385,8 @@ export class VehicleDetector implements IVehicleDetector {
     msContext.target = ['cpu'];
     msContext.cpu = {
       threadNum: 4,
-      threadAffinityMode: mindSporeLite.ThreadAffinityMode.BIG_CORES_FIRST
+      threadAffinityMode: mindSporeLite.ThreadAffinityMode.BIG_CORES_FIRST,
+      precisionMode: 'preferred_fp16'
     };
     return msContext;
   }
@@ -360,6 +397,12 @@ export class VehicleDetector implements IVehicleDetector {
       return;
     }
     const shape = inputs[0].shape;
+    let totalElements = shape && shape.length > 0 ? 1 : 0;
+    if (shape && shape.length > 0) {
+      for (let i = 0; i < shape.length; i++) {
+        totalElements *= shape[i];
+      }
+    }
     if (shape && shape.length === 4) {
       if (shape[3] === 3) {
         this.isNhwc = true;
@@ -370,6 +413,16 @@ export class VehicleDetector implements IVehicleDetector {
         this.inputHeight = shape[2] > 0 ? shape[2] : DEFAULT_INPUT_SIZE;
         this.inputWidth = shape[3] > 0 ? shape[3] : DEFAULT_INPUT_SIZE;
       }
+    }
+
+    this.inputExpectsFp16 = false;
+    try {
+      const inputBuf = inputs[0].getData();
+      if (totalElements > 0 && inputBuf.byteLength === totalElements * 2) {
+        this.inputExpectsFp16 = true;
+      }
+    } catch (_ignore) {
+      this.inputExpectsFp16 = false;
     }
   }
 }
