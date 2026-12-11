@@ -14,8 +14,8 @@ import { FrameCallback, ICameraService } from './ServiceContracts';
 
 const DOMAIN = 0x0001;
 const TAG = 'CarPalCameraService';
-const TARGET_ANALYSIS_WIDTH = 1280;
-const TARGET_ANALYSIS_HEIGHT = 720;
+const TARGET_ANALYSIS_WIDTH = 1920;
+const TARGET_ANALYSIS_HEIGHT = 1080;
 const MIN_SAMPLING_INTERVAL_MS = 200;
 
 /**
@@ -29,7 +29,7 @@ export class CameraService implements ICameraService {
   private readonly context: common.UIAbilityContext;
   private previewSurfaceId: string = '';
   private connectionPreference: CameraConnectionPreference = 'BUILT_IN';
-  private samplingIntervalMs: number = 1200;
+  private samplingIntervalMs: number = 500;
 
   private cameraManager: camera.CameraManager | undefined = undefined;
   private cameraInput: camera.CameraInput | undefined = undefined;

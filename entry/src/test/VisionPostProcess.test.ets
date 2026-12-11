@@ -200,6 +200,48 @@ export default function visionPostProcessTest(): void {
       expect(top3[0].trackId).assertEqual(2);
     });
 
+    it('select_top_k_prefers_large_foreground_left_car_over_tiny_centered_distant_car', 0, () => {
+      const detections: DetectionResult[] = [
+        {
+          trackId: 1,
+          category: VehicleCategory.CAR,
+          confidence: 0.89,
+          boundingBox: { left: 20, top: 380, right: 460, bottom: 600 },
+          rawOcrTexts: []
+        },
+        {
+          trackId: 2,
+          category: VehicleCategory.CAR,
+          confidence: 0.72,
+          boundingBox: { left: 605, top: 360, right: 675, bottom: 400 },
+          rawOcrTexts: []
+        },
+        {
+          trackId: 3,
+          category: VehicleCategory.TRUCK,
+          confidence: 0.54,
+          boundingBox: { left: 540, top: 350, right: 610, bottom: 405 },
+          rawOcrTexts: []
+        },
+        {
+          trackId: 4,
+          category: VehicleCategory.CAR,
+          confidence: 0.69,
+          boundingBox: { left: 860, top: 375, right: 945, bottom: 425 },
+          rawOcrTexts: []
+        }
+      ];
+
+      const ordered = selectTopKCandidates(detections, 1280, 720, 4);
+      expect(ordered.length).assertEqual(4);
+      expect(ordered[0].trackId).assertEqual(1);
+
+      const filtered = selectTopKCandidates(detections, 1280, 720, 4, 80, 45);
+      expect(filtered.length).assertEqual(2);
+      expect(filtered[0].trackId).assertEqual(1);
+      expect(filtered[1].trackId).assertEqual(4);
+    });
+
     it('preprocess_pixels_handles_bgra_letterbox_padding_and_layouts', 0, () => {
       // 4x2 图像（BGRA），B=10, G=120, R=255, A=255
       const pixels = new Uint8Array(4 * 2 * 4);

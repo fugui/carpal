@@ -16,8 +16,8 @@ import { FrameCallback, IVideoFileFrameSource, VideoProgressCallback } from './S
 
 const DOMAIN = 0x0001;
 const TAG = 'CarPalVideoSource';
-const MAX_TARGET_WIDTH = 1280;
-const MAX_TARGET_HEIGHT = 720;
+const MAX_TARGET_WIDTH = 1920;
+const MAX_TARGET_HEIGHT = 1080;
 const MIN_SAMPLING_INTERVAL_MS = 200;
 
 /**

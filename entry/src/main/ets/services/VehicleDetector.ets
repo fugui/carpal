@@ -144,6 +144,27 @@ export class VehicleDetector implements IVehicleDetector {
     };
     await pixelMap.readPixels(area);
     const pixels = new Uint8Array(area.pixels);
+    return await this.detectFromBgra(pixels, srcWidth, srcHeight, imageInfo.pixelFormat);
+  }
+
+  /**
+   * 直接复用调用方已读取的整帧 BGRA_8888 缓冲执行车辆检测，避免流水线单帧多次 readPixels 拷贝。
+   */
+  async detectFromBgra(
+    pixels: Uint8Array,
+    srcWidth: number,
+    srcHeight: number,
+    pixelFormat: number = 0
+  ): Promise<DetectionResult[]> {
+    if (!this.model) {
+      throw new CarPalError(
+        CarPalErrorCode.ERR_MODEL_LOAD_FAILED,
+        '检测模型尚未初始化'
+      );
+    }
+    if (srcWidth <= 0 || srcHeight <= 0 || pixels.length < srcWidth * srcHeight * 4) {
+      return [];
+    }
 
     const prepared = preprocessPixelsToYoloInput(
       pixels,
@@ -196,7 +217,7 @@ export class VehicleDetector implements IVehicleDetector {
         ? ` (回退:${this.nnrtFallbackReason})`
         : '';
     this.lastDiagnosticSummary =
-      `[${this.backendLabel}] 帧${srcWidth}x${srcHeight}(fmt=${imageInfo.pixelFormat}) ` +
+      `[${this.backendLabel}] 帧${srcWidth}x${srcHeight}(fmt=${pixelFormat}) ` +
       `检出${runResult.detections.length}车 车类最高${maxScorePct}%${suffix}${fallbackNote}`;
 
     return runResult.detections;

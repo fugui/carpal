@@ -56,5 +56,33 @@ export default function licensePlateParserTest(): void {
 
       expect(parseLicensePlate('粤O12345')).assertNull();
     });
+
+    it('parse_handles_fullwidth_traditional_and_confused_province_prefixes', 0, () => {
+      const fullWidth = parseLicensePlate('粤Ｂ·９６７ＭＦ');
+      expect(fullWidth !== null).assertTrue();
+      expect(fullWidth?.plateNo).assertEqual('粤B967MF');
+
+      const tradGuangdong = parseLicensePlate('粵B967MF');
+      expect(tradGuangdong !== null).assertTrue();
+      expect(tradGuangdong?.plateNo).assertEqual('粤B967MF');
+
+      const confusedAo = parseLicensePlate('奥B967MF');
+      expect(confusedAo !== null).assertTrue();
+      expect(confusedAo?.plateNo).assertEqual('粤B967MF');
+
+      const confusedLu = parseLicensePlate('泸AD12345');
+      expect(confusedLu !== null).assertTrue();
+      expect(confusedLu?.plateNo).assertEqual('沪AD12345');
+      expect(confusedLu?.plateType).assertEqual(PlateType.NEW_ENERGY);
+
+      const eightToB = parseLicensePlate('粤8967MF');
+      expect(eightToB !== null).assertTrue();
+      expect(eightToB?.plateNo).assertEqual('粤B967MF');
+
+      // 防止误伤奥迪车型文字
+      expect(parseLicensePlate('一汽奥迪 Q5')).assertNull();
+      expect(parseLicensePlate('奥迪Q5L')).assertNull();
+      expect(parseLicensePlate('粤O12345')).assertNull();
+    });
   });
 }

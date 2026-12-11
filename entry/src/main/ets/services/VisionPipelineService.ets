@@ -9,9 +9,11 @@ import {
   VideoPlaybackMode,
   VideoSourceType
 } from '../models/CarPalTypes';
-import { computeTailCropBox, selectTopKCandidates } from '../utils/VisionGeometry';
+import { downsampleBgraForPreview } from '../utils/OcrImagePreprocessor';
+import { findFuzzyEncounterKey, VehicleTracker } from '../utils/VehicleTracker';
+import { selectTopKCandidates } from '../utils/VisionGeometry';
 import { CameraService } from './CameraService';
-import { OcrEngine } from './OcrEngine';
+import { OcrEngine, VehicleOcrRunResult } from './OcrEngine';
 import { PipelineFrameResult, VideoProgressCallback } from './ServiceContracts';
 import { VehicleDetector } from './VehicleDetector';
 import { VideoFileFrameSource } from './VideoFileFrameSource';
@@ -19,7 +21,10 @@ import { VideoFileFrameSource } from './VideoFileFrameSource';
 const DOMAIN = 0x0001;
 const TAG = 'CarPalVisionPipeline';
 const DEFAULT_MODEL_PATH = 'models/yolov8n.ms';
-const MAX_OCR_VEHICLES_PER_FRAME = 3;
+const MAX_OCR_VEHICLES_PER_FRAME = 4;
+const MIN_OCR_VEHICLE_WIDTH_PX = 68;
+const MIN_OCR_VEHICLE_HEIGHT_PX = 40;
+const FUZZY_ENCOUNTER_WINDOW_MS = 20000;
 
 export type PipelineResultListener = (result: PipelineFrameResult) => void;
 export type PreviewPixelMapListener = (preview: image.PixelMap) => void;
@@ -41,6 +46,7 @@ export class VisionPipelineService {
   private ocrInitError: string = '';
 
   private encounterMap: Map<string, EncounterRecord> = new Map<string, EncounterRecord>();
+  private tracker: VehicleTracker = new VehicleTracker();
   private nextEncounterId: number = 1;
   private activeTripId: string = `trip_${Date.now()}`;
 
@@ -124,6 +130,7 @@ export class VisionPipelineService {
 
   async startCamera(): Promise<void> {
     await this.stopActiveSource();
+    this.tracker.reset();
     this.activeSourceType = 'LIVE_CAMERA';
     this.activeTripId = `cam_${Date.now()}`;
     await this.cameraService.start(async (pixelMap: image.PixelMap, timestamp: number) => {
@@ -140,10 +147,11 @@ export class VisionPipelineService {
     mode: VideoPlaybackMode
   ): Promise<VideoMetadataInfo> {
     await this.stopActiveSource();
+    this.tracker.reset();
     this.activeSourceType = 'VIDEO_FILE';
     const baseEpoch = Date.now();
     this.activeTripId = `vid_${baseEpoch}`;
-    this.videoSource.setSamplingInterval(mode === 'FAST_SCAN' ? 500 : 1000);
+    this.videoSource.setSamplingInterval(mode === 'FAST_SCAN' ? 250 : 400);
     const meta = await this.videoSource.open(uri, mode, baseEpoch);
     await this.videoSource.start(async (pixelMap: image.PixelMap, timestamp: number) => {
       await this.processFrame(pixelMap, timestamp, 'VIDEO_FILE');
@@ -153,7 +161,7 @@ export class VisionPipelineService {
 
   setVideoPlaybackMode(mode: VideoPlaybackMode): void {
     this.videoSource.setMode(mode);
-    this.videoSource.setSamplingInterval(mode === 'FAST_SCAN' ? 500 : 1000);
+    this.videoSource.setSamplingInterval(mode === 'FAST_SCAN' ? 250 : 400);
   }
 
   pauseVideo(): void {
@@ -175,10 +183,12 @@ export class VisionPipelineService {
   async stopActiveSource(): Promise<void> {
     await this.cameraService.stop();
     await this.videoSource.stop();
+    this.tracker.reset();
   }
 
   clearSessionEncounters(): void {
     this.encounterMap.clear();
+    this.tracker.reset();
   }
 
   async release(): Promise<void> {
@@ -197,9 +207,11 @@ export class VisionPipelineService {
     const frameW = imgInfo.size.width;
     const frameH = imgInfo.size.height;
 
-    // 本地录像模式下额外克隆一份展示用 PixelMap 给 UI（由 UI 接管并释放旧帧）
-    if (sourceType === 'VIDEO_FILE' && this.previewPixelMapListener) {
-      const previewCopy = await this.clonePixelMapForPreview(pixelMap, frameW, frameH);
+    const bgraPixels = await this.readFrameBgraPixels(pixelMap, frameW, frameH);
+
+    // 本地录像模式下通过抽样轻量预览图给 UI（由 UI 接管并释放旧帧）
+    if (sourceType === 'VIDEO_FILE' && this.previewPixelMapListener && bgraPixels) {
+      const previewCopy = await this.createPreviewFromBgra(bgraPixels, frameW, frameH);
       if (previewCopy) {
         this.previewPixelMapListener(previewCopy);
       }
@@ -209,7 +221,9 @@ export class VisionPipelineService {
     let frameStatusMessage = this.modelStatusMessage;
     if (this.detector.isReady()) {
       try {
-        detections = await this.detector.detect(pixelMap);
+        detections = bgraPixels
+          ? await this.detector.detectFromBgra(bgraPixels, frameW, frameH, imgInfo.pixelFormat)
+          : await this.detector.detect(pixelMap);
         this.modelStatusMessage = `检测已就绪 (${this.detector.getBackendLabel()})`;
         frameStatusMessage = this.detector.getLastDiagnosticSummary();
       } catch (error) {
@@ -220,38 +234,71 @@ export class VisionPipelineService {
     }
 
     if (detections.length > 0) {
+      this.tracker.updateDetections(detections, timestamp);
+
       if (!this.ocrAvailable) {
         frameStatusMessage = `${frameStatusMessage} | OCR未就绪(${this.ocrInitError})`;
-      } else {
-        const topCandidates = selectTopKCandidates(
-          detections,
-          frameW,
-          frameH,
-          MAX_OCR_VEHICLES_PER_FRAME
-        );
+      } else if (bgraPixels) {
+        const prioritizedCandidates = this.pickOcrTargets(detections, frameW, frameH, timestamp);
         let firstMatchedPlate = '';
+        let firstSourceTag = '';
         let firstRawOcrSnippet = '';
         let lastCropInfo = '';
-        for (let i = 0; i < topCandidates.length; i++) {
-          const cropInfo = await this.enrichDetectionWithOcr(
-            pixelMap,
-            topCandidates[i],
+
+        for (let i = 0; i < prioritizedCandidates.length; i++) {
+          const target = prioritizedCandidates[i];
+          const ocrOutcome: VehicleOcrRunResult = await this.ocrEngine.recognizeVehicleFromBgra(
+            bgraPixels,
             frameW,
-            frameH
+            frameH,
+            target.boundingBox
           );
-          if (cropInfo) {
-            lastCropInfo = cropInfo;
+          if (ocrOutcome.cropDesc) {
+            lastCropInfo = ocrOutcome.cropDesc;
           }
-          const plateInfo = topCandidates[i].plateInfo;
-          if (!firstMatchedPlate && plateInfo) {
-            firstMatchedPlate = plateInfo.plateNo;
-          } else if (!firstRawOcrSnippet && topCandidates[i].rawOcrTexts.length > 0) {
-            firstRawOcrSnippet = topCandidates[i].rawOcrTexts.join(' ').slice(0, 24);
+          target.rawOcrTexts = ocrOutcome.rawLines;
+
+          const votedPlate = this.tracker.recordOcrResult(
+            target.trackId,
+            timestamp,
+            ocrOutcome.meta.plateInfo,
+            ocrOutcome.meta.brandModel
+          );
+          if (votedPlate) {
+            target.plateInfo = votedPlate;
+          } else if (ocrOutcome.meta.plateInfo) {
+            target.plateInfo = ocrOutcome.meta.plateInfo;
+          }
+          if (ocrOutcome.meta.brandModel) {
+            target.brandModel = ocrOutcome.meta.brandModel;
+          }
+
+          if (!firstMatchedPlate && target.plateInfo) {
+            firstMatchedPlate = target.plateInfo.plateNo;
+            firstSourceTag = ocrOutcome.sourceTag || '追踪';
+          } else if (!firstRawOcrSnippet && ocrOutcome.rawLines.length > 0) {
+            firstRawOcrSnippet = ocrOutcome.rawLines.join(' ').slice(0, 24);
           }
         }
-        const ocrErr = this.ocrEngine.getLastError();
+
+        // 将跨帧已确认的车牌/车型回填到当前帧全部被跟踪车辆
+        this.tracker.applyTrackInfo(detections);
+
+        if (!firstMatchedPlate) {
+          for (let i = 0; i < detections.length; i++) {
+            const trackedPlate = detections[i].plateInfo;
+            if (trackedPlate) {
+              firstMatchedPlate = trackedPlate.plateNo;
+              firstSourceTag = '追踪';
+              break;
+            }
+          }
+        }
+
+        const ocrErr = prioritizedCandidates.length > 0 ? this.ocrEngine.getLastError() : '';
         if (firstMatchedPlate) {
-          frameStatusMessage = `${frameStatusMessage} | 车牌:${firstMatchedPlate}`;
+          const tagSuffix = firstSourceTag ? `[${firstSourceTag}]` : '';
+          frameStatusMessage = `${frameStatusMessage} | 车牌${tagSuffix}:${firstMatchedPlate}`;
         } else if (firstRawOcrSnippet) {
           frameStatusMessage = `${frameStatusMessage} | OCR:[${firstRawOcrSnippet}]`;
         } else if (ocrErr) {
@@ -279,51 +326,51 @@ export class VisionPipelineService {
     }
   }
 
-  private async enrichDetectionWithOcr(
-    framePixelMap: image.PixelMap,
-    target: DetectionResult,
+  private pickOcrTargets(
+    detections: DetectionResult[],
     frameW: number,
-    frameH: number
-  ): Promise<string> {
-    const cropBox = computeTailCropBox(target.boundingBox, frameW, frameH, 0.4, 24);
-    if (!cropBox) {
-      return '';
+    frameH: number,
+    timestamp: number
+  ): DetectionResult[] {
+    const readableVehicles = selectTopKCandidates(
+      detections,
+      frameW,
+      frameH,
+      10,
+      MIN_OCR_VEHICLE_WIDTH_PX,
+      MIN_OCR_VEHICLE_HEIGHT_PX
+    );
+
+    const unconfirmed: DetectionResult[] = [];
+    const singleHit: DetectionResult[] = [];
+    const reverify: DetectionResult[] = [];
+
+    for (let i = 0; i < readableVehicles.length; i++) {
+      const det = readableVehicles[i];
+      if (!this.tracker.shouldRunOcr(det.trackId, timestamp)) {
+        continue;
+      }
+      const hits = this.tracker.getPlateHitCount(det.trackId);
+      if (hits === 0) {
+        unconfirmed.push(det);
+      } else if (hits === 1) {
+        singleHit.push(det);
+      } else {
+        reverify.push(det);
+      }
     }
 
-    let cropInfo = `${Math.floor(cropBox.right) - Math.floor(cropBox.left)}x${
-      Math.floor(cropBox.bottom) - Math.floor(cropBox.top)
-    }`;
-    let cropPixelMap: image.PixelMap | null = null;
-    try {
-      cropPixelMap = await this.ocrEngine.cropPixelMapSafely(framePixelMap, cropBox);
-      if (!cropPixelMap) {
-        return '';
-      }
-      const cropImgInfo = await cropPixelMap.getImageInfo();
-      cropInfo = `${cropImgInfo.size.width}x${cropImgInfo.size.height}`;
-      const lines = await this.ocrEngine.recognizeCrop(cropPixelMap);
-      target.rawOcrTexts = lines;
-      const meta = this.ocrEngine.extractVehicleMeta(lines);
-      if (meta.plateInfo) {
-        target.plateInfo = meta.plateInfo;
-      }
-      if (meta.brandModel) {
-        target.brandModel = meta.brandModel;
-      }
-      return cropInfo;
-    } catch (error) {
-      const err = error as BusinessError;
-      hilog.warn(DOMAIN, TAG, '车尾裁剪 OCR 异常 code=%{public}d msg=%{public}s', err.code, err.message);
-      return cropInfo;
-    } finally {
-      if (cropPixelMap) {
-        try {
-          await cropPixelMap.release();
-        } catch (_ignore) {
-          // 忽略释放异常
-        }
-      }
+    const ordered: DetectionResult[] = [];
+    for (let i = 0; i < unconfirmed.length && ordered.length < MAX_OCR_VEHICLES_PER_FRAME; i++) {
+      ordered.push(unconfirmed[i]);
     }
+    for (let i = 0; i < singleHit.length && ordered.length < MAX_OCR_VEHICLES_PER_FRAME; i++) {
+      ordered.push(singleHit[i]);
+    }
+    for (let i = 0; i < reverify.length && ordered.length < MAX_OCR_VEHICLES_PER_FRAME; i++) {
+      ordered.push(reverify[i]);
+    }
+    return ordered;
   }
 
   private updateEncounterRecords(
@@ -332,24 +379,46 @@ export class VisionPipelineService {
     sourceType: VideoSourceType
   ): void {
     const roadLabel = sourceType === 'VIDEO_FILE' ? '录像回放' : '实时相机识别';
+    const existingKeys: string[] = [];
+    const existingLastSeen = new Map<string, number>();
+    this.encounterMap.forEach((value: EncounterRecord, key: string) => {
+      existingKeys.push(key);
+      existingLastSeen.set(key, value.lastSeenAt);
+    });
+
     for (let i = 0; i < detections.length; i++) {
       const det = detections[i];
       if (!det.plateInfo) {
         continue;
       }
       const plateNo = det.plateInfo.plateNo;
-      const existing = this.encounterMap.get(plateNo);
-      if (existing) {
-        existing.lastSeenAt = Math.max(existing.lastSeenAt, timestamp);
-        existing.durationSec = Math.max(
+      let record = this.encounterMap.get(plateNo);
+
+      if (!record) {
+        const fuzzyKey = findFuzzyEncounterKey(
+          existingKeys,
+          existingLastSeen,
+          plateNo,
+          timestamp,
+          FUZZY_ENCOUNTER_WINDOW_MS
+        );
+        if (fuzzyKey) {
+          record = this.encounterMap.get(fuzzyKey);
+        }
+      }
+
+      if (record) {
+        record.lastSeenAt = Math.max(record.lastSeenAt, timestamp);
+        record.durationSec = Math.max(
           0,
-          Math.floor((existing.lastSeenAt - existing.firstSeenAt) / 1000)
+          Math.floor((record.lastSeenAt - record.firstSeenAt) / 1000)
         );
         if (det.brandModel && det.brandModel.length > 0) {
-          existing.brandModel = det.brandModel;
+          record.brandModel = det.brandModel;
         }
+        existingLastSeen.set(record.plateNo, record.lastSeenAt);
       } else {
-        const record: EncounterRecord = {
+        const newRecord: EncounterRecord = {
           id: this.nextEncounterId,
           tripId: this.activeTripId,
           plateNo: plateNo,
@@ -363,7 +432,9 @@ export class VisionPipelineService {
           snapshotPath: ''
         };
         this.nextEncounterId += 1;
-        this.encounterMap.set(plateNo, record);
+        this.encounterMap.set(plateNo, newRecord);
+        existingKeys.push(plateNo);
+        existingLastSeen.set(plateNo, timestamp);
       }
     }
   }
@@ -377,11 +448,11 @@ export class VisionPipelineService {
     return list;
   }
 
-  private async clonePixelMapForPreview(
-    source: image.PixelMap,
+  private async readFrameBgraPixels(
+    pixelMap: image.PixelMap,
     width: number,
     height: number
-  ): Promise<image.PixelMap | null> {
+  ): Promise<Uint8Array | null> {
     if (width <= 0 || height <= 0) {
       return null;
     }
@@ -396,11 +467,32 @@ export class VisionPipelineService {
           size: { width: width, height: height }
         }
       };
-      await source.readPixels(area);
-      return await image.createPixelMap(area.pixels, {
+      await pixelMap.readPixels(area);
+      return new Uint8Array(area.pixels);
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  private async createPreviewFromBgra(
+    bgraPixels: Uint8Array,
+    width: number,
+    height: number
+  ): Promise<image.PixelMap | null> {
+    const downsampled = downsampleBgraForPreview(bgraPixels, width, height, 960);
+    if (!downsampled) {
+      return null;
+    }
+    try {
+      const previewBuffer = downsampled.pixels.buffer.slice(
+        downsampled.pixels.byteOffset,
+        downsampled.pixels.byteOffset + downsampled.pixels.byteLength
+      );
+      return await image.createPixelMap(previewBuffer, {
         editable: false,
+        srcPixelFormat: image.PixelMapFormat.BGRA_8888,
         pixelFormat: image.PixelMapFormat.BGRA_8888,
-        size: { width: width, height: height }
+        size: { width: downsampled.width, height: downsampled.height }
       });
     } catch (_err) {
       return null;

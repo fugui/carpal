@@ -172,13 +172,16 @@ export function isVehicleEntityCategory(category: VehicleCategory): boolean {
 }
 
 /**
- * 对单帧车辆检测结果按边界框面积与画面居中度综合评分排序，仅选取前 K 辆近景车辆送入 OCR。
+ * 对单帧车辆检测结果按线性尺寸、画面纵向贴近度与居中度综合评分排序，
+ * 优先选取近景清晰车辆送入 OCR，并支持过滤过小远景目标。
  */
 export function selectTopKCandidates(
   detections: DetectionResult[],
   imgWidth: number,
   imgHeight: number,
-  maxCount: number = 3
+  maxCount: number = 3,
+  minWidthPx: number = 0,
+  minHeightPx: number = 0
 ): DetectionResult[] {
   if (maxCount <= 0 || detections.length === 0) {
     return [];
@@ -191,14 +194,21 @@ export function selectTopKCandidates(
 
   const vehicles: DetectionResult[] = [];
   for (let i = 0; i < detections.length; i++) {
-    if (isVehicleEntityCategory(detections[i].category)) {
-      vehicles.push(detections[i]);
+    const det = detections[i];
+    if (!isVehicleEntityCategory(det.category)) {
+      continue;
     }
+    const width = Math.max(0, det.boundingBox.right - det.boundingBox.left);
+    const height = Math.max(0, det.boundingBox.bottom - det.boundingBox.top);
+    if (width < minWidthPx || height < minHeightPx) {
+      continue;
+    }
+    vehicles.push(det);
   }
 
   vehicles.sort((a: DetectionResult, b: DetectionResult) => {
-    const scoreA = computeCandidatePriority(a.boundingBox, frameArea, centerX, safeW);
-    const scoreB = computeCandidatePriority(b.boundingBox, frameArea, centerX, safeW);
+    const scoreA = computeCandidatePriority(a.boundingBox, frameArea, centerX, safeW, safeH);
+    const scoreB = computeCandidatePriority(b.boundingBox, frameArea, centerX, safeW, safeH);
     return scoreB - scoreA;
   });
 
@@ -212,14 +222,16 @@ function computeCandidatePriority(
   box: BoundingBox,
   frameArea: number,
   centerX: number,
-  frameWidth: number
+  frameWidth: number,
+  frameHeight: number
 ): number {
   const width = Math.max(0, box.right - box.left);
   const height = Math.max(0, box.bottom - box.top);
-  const areaRatio = Math.min(1, (width * height) / frameArea);
+  const sizeScore = Math.min(1, Math.sqrt((width * height) / frameArea) / 0.35);
+  const bottomScore = Math.min(1, Math.max(0, box.bottom) / frameHeight);
   const boxCenterX = (box.left + box.right) / 2;
   const centerScore = Math.max(0, 1 - Math.abs(boxCenterX - centerX) / (frameWidth / 2));
-  return areaRatio * 0.7 + centerScore * 0.3;
+  return sizeScore * 0.75 + bottomScore * 0.15 + centerScore * 0.10;
 }
 
 /**
