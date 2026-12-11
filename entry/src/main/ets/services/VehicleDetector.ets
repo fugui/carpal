@@ -161,7 +161,10 @@ export class VehicleDetector implements IVehicleDetector {
       const err = error as BusinessError;
       firstErrorReason = `${err.code}:${err.message}`;
       if (!this.usingNnrt) {
-        throw error;
+        if (error instanceof CarPalError) {
+          throw error;
+        }
+        throw new Error(`模型推理失败 (${err.code}): ${err.message}`);
       }
     }
 
