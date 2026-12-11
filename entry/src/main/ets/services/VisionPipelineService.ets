@@ -9,7 +9,8 @@ import {
   VideoPlaybackMode,
   VideoSourceType
 } from '../models/CarPalTypes';
-import { findFuzzyEncounterKey, VehicleTracker } from '../utils/VehicleTracker';
+import { CompanionTracker } from '../utils/CompanionTracker';
+import { VehicleTracker } from '../utils/VehicleTracker';
 import { selectTopKCandidates } from '../utils/VisionGeometry';
 import { CameraService } from './CameraService';
 import { OcrEngine, VehicleOcrRunResult } from './OcrEngine';
@@ -22,7 +23,6 @@ const TAG = 'CarPalVisionPipeline';
 const DEFAULT_MODEL_PATH = 'models/yolov8n.ms';
 const MAX_OCR_VEHICLES_PER_FRAME = 2;
 const MAX_OCR_CALLS_PER_FRAME = 2;
-const FUZZY_ENCOUNTER_WINDOW_MS = 20000;
 
 export type PipelineResultListener = (result: PipelineFrameResult) => void;
 export type PreviewPixelMapListener = (preview: image.PixelMap) => void;
@@ -43,9 +43,8 @@ export class VisionPipelineService {
   private ocrAvailable: boolean = false;
   private ocrInitError: string = '';
 
-  private encounterMap: Map<string, EncounterRecord> = new Map<string, EncounterRecord>();
+  private companionTracker: CompanionTracker = new CompanionTracker();
   private tracker: VehicleTracker = new VehicleTracker();
-  private nextEncounterId: number = 1;
   private activeTripId: string = `trip_${Date.now()}`;
 
   private resultListener: PipelineResultListener | undefined = undefined;
@@ -185,7 +184,7 @@ export class VisionPipelineService {
   }
 
   clearSessionEncounters(): void {
-    this.encounterMap.clear();
+    this.companionTracker.clear();
     this.tracker.reset();
   }
 
@@ -398,85 +397,23 @@ export class VisionPipelineService {
     sourceType: VideoSourceType
   ): void {
     const roadLabel = sourceType === 'VIDEO_FILE' ? '录像回放' : '实时相机识别';
-    const existingKeys: string[] = [];
-    const existingLastSeen = new Map<string, number>();
-    this.encounterMap.forEach((value: EncounterRecord, key: string) => {
-      existingKeys.push(key);
-      existingLastSeen.set(key, value.lastSeenAt);
-    });
-
     for (let i = 0; i < detections.length; i++) {
       const det = detections[i];
       if (!det.plateInfo) {
         continue;
       }
-      const plateNo = det.plateInfo.plateNo;
-      let record = this.encounterMap.get(plateNo);
-
-      if (!record) {
-        const fuzzyKey = findFuzzyEncounterKey(
-          existingKeys,
-          existingLastSeen,
-          plateNo,
-          timestamp,
-          FUZZY_ENCOUNTER_WINDOW_MS
-        );
-        if (fuzzyKey) {
-          record = this.encounterMap.get(fuzzyKey);
-        }
-      }
-
-      if (record) {
-        record.lastSeenAt = Math.max(record.lastSeenAt, timestamp);
-        record.durationSec = Math.max(
-          0,
-          Math.floor((record.lastSeenAt - record.firstSeenAt) / 1000)
-        );
-        if (det.brandModel && det.brandModel.length > 0) {
-          record.brandModel = det.brandModel;
-        }
-        existingLastSeen.set(record.plateNo, record.lastSeenAt);
-      } else {
-        const newRecord: EncounterRecord = {
-          id: this.nextEncounterId,
-          tripId: this.activeTripId,
-          plateNo: plateNo,
-          brandModel: det.brandModel ?? '未知车型',
-          firstSeenAt: timestamp,
-          lastSeenAt: timestamp,
-          durationSec: 0,
-          roadName: roadLabel,
-          latitude: 0,
-          longitude: 0,
-          snapshotPath: ''
-        };
-        this.nextEncounterId += 1;
-        this.encounterMap.set(plateNo, newRecord);
-        existingKeys.push(plateNo);
-        existingLastSeen.set(plateNo, timestamp);
-      }
+      this.companionTracker.observe(
+        det.plateInfo.plateNo,
+        det.brandModel,
+        timestamp,
+        this.activeTripId,
+        roadLabel
+      );
     }
   }
 
   private getSortedEncounters(): EncounterRecord[] {
-    const list: EncounterRecord[] = [];
-    this.encounterMap.forEach((value: EncounterRecord) => {
-      list.push({
-        id: value.id,
-        tripId: value.tripId,
-        plateNo: value.plateNo,
-        brandModel: value.brandModel,
-        firstSeenAt: value.firstSeenAt,
-        lastSeenAt: value.lastSeenAt,
-        durationSec: value.durationSec,
-        roadName: value.roadName,
-        latitude: value.latitude,
-        longitude: value.longitude,
-        snapshotPath: value.snapshotPath
-      });
-    });
-    list.sort((a: EncounterRecord, b: EncounterRecord) => b.lastSeenAt - a.lastSeenAt);
-    return list;
+    return this.companionTracker.getSnapshot();
   }
 
   private async readFrameBgraPixels(

@@ -7,7 +7,7 @@
 
 ## 任务拆解（TDD 先行）
 
-- [ ] **T2.1 多帧投票与编辑距离纠错 (`CompanionTracker`)**
+- [x] **T2.1 多帧投票与编辑距离纠错 (`CompanionTracker`)**（已完成纯逻辑与单测，待真机/DevEco 单测验证）
   - 先编写 Hypium 单测：覆盖 `IoU >= 0.35` 跨帧关联、5 帧字符级投票、编辑距离 `<= 1` 误识合并、4 分钟瞬断缓冲。
   - 实现 `ICompanionTracker` 状态机，区分本次行程同行时长与跨行程历史次数。
 - [ ] **T2.2 定位与车速联动服务 (`LocationService`)**

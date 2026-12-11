@@ -82,3 +82,15 @@ flowchart LR
 - **持续同行（EXTENDED）**：后续帧继续识别到该车牌，更新 `lastSeenAt`、`durationSec = lastSeenAt - firstSeenAt` 与最新经纬度。
 - **瞬断缓冲（GAP_TOLERANCE）**：车辆被变道/大车遮挡离开画面后，在 **宽限窗口（默认 240 秒 / 4 分钟）** 内重新出现于同一行程，直接沿用原同行会话，持续累加同行时长，不重复增加历史同行次数。
 - **会话结束（CLOSED）**：超过宽限窗口未再出现或当前行程结束，落库最终 `durationSec`；跨不同行程或间隔超过 30 分钟的新相遇才计入 `vehicles.encounter_count + 1`。
+
+---
+
+## M2 同行会话状态机（`CompanionTracker`，T2.1）
+
+纯函数式工具类 `utils/CompanionTracker.ets`，从 `VisionPipelineService` 中抽离同行记录逻辑，便于单测与后续对接 RDB。
+
+- **会话键**：以标准车牌 `plateNo` 为键；新车牌若与「窗口内（默认 20s）同省份、同长度、编辑距离 = 1」的活跃会话匹配，则归并（OCR 误识容错）。
+- **瞬断缓冲**：同一车牌再次出现距上次 `lastSeenAt` ≤ `gapMs`（默认 4 分钟）视为同一次同行，仅累加时长（`durationSec = (lastSeenAt - firstSeenAt)/1000`），不新增会话；超过 `gapMs` 则开启新会话（新 `id`），旧会话保留在列表中作为历史。
+- **历史次数**：`getSessionCount(plateNo)` 返回本进程内该车牌的会话数，M2 的 T2.3 以其为基础累加 `vehicles.encounter_count`。
+- **新会话事件**：`observe()` 返回 `{ record, isNewSession }`，持久化层据此仅在新会话时执行 `+1`。
+- **车型回填**：非空 `brandModel` 覆盖 `未知车型`。

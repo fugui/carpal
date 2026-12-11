@@ -46,6 +46,11 @@
   - 执行跨帧 IoU 关联、字符级投票、编辑距离归并，返回当前行程活跃同行列表快照。
 - `endTrip(): Promise<void>`
 
+> M2-T2.1 纯逻辑实现：`utils/CompanionTracker.ets`
+> - `observe(plateNo, brandModel, timestamp, tripId, roadName): { record: EncounterRecord; isNewSession: boolean }`
+> - `getSnapshot(): EncounterRecord[]`（按 `lastSeenAt` 倒序，返回拷贝）、`getSessionCount(plateNo): number`、`clear(): void`
+> - 构造参数：`gapMs`（默认 240000）、`fuzzyWindowMs`（默认 20000）。
+
 ### 1.5 `ILocationService`（定位、车速与道路解析）
 - `startTracking(onUpdate: (snapshot: LocationSnapshot) => void): Promise<void>`
 - `getCurrentSnapshot(): LocationSnapshot`（含 `latitude`、`longitude`、`speedKmh`、`roadName`）
