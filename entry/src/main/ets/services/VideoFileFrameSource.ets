@@ -87,35 +87,49 @@ export class VideoFileFrameSource implements IVideoFileFrameSource {
       this.fileHandle = openedFile;
 
       // 1. 提取元数据后必须立即释放 extractor，禁止与 AVImageGenerator 并发共用同一 fd
-      extractor = await media.createAVMetadataExtractor();
-      extractor.fdSrc = { fd: openedFile.fd };
-      const rawMeta = await extractor.fetchMetadata();
-      await extractor.release();
-      extractor = undefined;
+      if (canIUse('SystemCapability.Multimedia.Media.AVMetadataExtractor')) {
+        extractor = await media.createAVMetadataExtractor();
+        extractor.fdSrc = { fd: openedFile.fd };
+        const rawMeta = await extractor.fetchMetadata();
+        await extractor.release();
+        extractor = undefined;
 
-      const durationMs = Math.max(0, Number(rawMeta.duration ?? 0));
-      const videoWidth = Math.max(64, Number(rawMeta.videoWidth ?? 1280));
-      const videoHeight = Math.max(64, Number(rawMeta.videoHeight ?? 720));
+        const durationMs = Math.max(0, Number(rawMeta.duration ?? 0));
+        const videoWidth = Math.max(64, Number(rawMeta.videoWidth ?? 1280));
+        const videoHeight = Math.max(64, Number(rawMeta.videoHeight ?? 720));
 
-      this.metadata = {
-        durationMs: durationMs,
-        width: videoWidth,
-        height: videoHeight
-      };
-      this.computeScaledFrameSize(videoWidth, videoHeight);
+        this.metadata = {
+          durationMs: durationMs,
+          width: videoWidth,
+          height: videoHeight
+        };
+        this.computeScaledFrameSize(videoWidth, videoHeight);
+      } else {
+        throw new CarPalError(
+          CarPalErrorCode.ERR_VIDEO_FILE_UNSUPPORTED,
+          '当前设备不支持视频元数据解析能力'
+        );
+      }
 
       // 2. 创建 AVImageGenerator 供后续连续按时间戳抽帧
-      const generator = await media.createAVImageGenerator();
-      generator.fdSrc = { fd: openedFile.fd };
-      this.imageGenerator = generator;
+      if (canIUse('SystemCapability.Multimedia.Media.AVImageGenerator')) {
+        const generator = await media.createAVImageGenerator();
+        generator.fdSrc = { fd: openedFile.fd };
+        this.imageGenerator = generator;
+      } else {
+        throw new CarPalError(
+          CarPalErrorCode.ERR_VIDEO_FILE_UNSUPPORTED,
+          '当前设备不支持视频抽帧能力'
+        );
+      }
 
       hilog.info(
         DOMAIN,
         TAG,
         '打开录像成功 duration=%{public}dms size=%{public}dx%{public}d target=%{public}dx%{public}d',
-        durationMs,
-        videoWidth,
-        videoHeight,
+        this.metadata.durationMs,
+        this.metadata.width,
+        this.metadata.height,
         this.targetWidth,
         this.targetHeight
       );
@@ -129,6 +143,9 @@ export class VideoFileFrameSource implements IVideoFileFrameSource {
         }
       }
       await this.stop();
+      if (error instanceof CarPalError) {
+        throw error;
+      }
       const err = error as BusinessError;
       throw new CarPalError(
         CarPalErrorCode.ERR_VIDEO_FILE_UNSUPPORTED,
@@ -246,14 +263,16 @@ export class VideoFileFrameSource implements IVideoFileFrameSource {
       let framePixelMap: image.PixelMap | undefined = undefined;
 
       try {
-        framePixelMap = await this.imageGenerator.fetchFrameByTime(
-          timeUs,
-          media.AVImageQueryOptions.AV_IMAGE_QUERY_CLOSEST,
-          {
-            width: this.targetWidth,
-            height: this.targetHeight
-          }
-        );
+        if (canIUse('SystemCapability.Multimedia.Media.AVImageGenerator')) {
+          framePixelMap = await this.imageGenerator.fetchFrameByTime(
+            timeUs,
+            media.AVImageQueryOptions.AV_IMAGE_QUERY_CLOSEST,
+            {
+              width: this.targetWidth,
+              height: this.targetHeight
+            }
+          );
+        }
       } catch (error) {
         const err = error as BusinessError;
         hilog.warn(

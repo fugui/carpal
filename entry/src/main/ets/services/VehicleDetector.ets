@@ -164,11 +164,11 @@ export class VehicleDetector implements IVehicleDetector {
     msContext.nnrt = {};
     const devices = mindSporeLite.getAllNNRTDeviceDescriptions();
     if (devices && devices.length > 0) {
-      msContext.nnrt.deviceID = devices[0].deviceID;
+      msContext.nnrt.deviceID = devices[0].deviceID();
     }
     msContext.cpu = {
       threadNum: 2,
-      threadAffinityMode: mindSporeLite.ThreadAffinityMode.MID_CPU
+      threadAffinityMode: mindSporeLite.ThreadAffinityMode.NO_AFFINITIES
     };
     return msContext;
   }

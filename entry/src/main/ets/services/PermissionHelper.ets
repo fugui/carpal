@@ -25,8 +25,21 @@ async function isPermissionGranted(
   tokenId: number,
   permission: Permissions
 ): Promise<boolean> {
-  const status = await atManager.checkAccessToken(tokenId, permission);
-  return status === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+  try {
+    const status = await atManager.checkAccessToken(tokenId, permission);
+    return status === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+  } catch (error) {
+    const err = error as BusinessError;
+    hilog.warn(
+      DOMAIN,
+      TAG,
+      '检查权限状态异常 permission=%{public}s code=%{public}d msg=%{public}s',
+      permission,
+      err.code,
+      err.message
+    );
+    return false;
+  }
 }
 
 /**

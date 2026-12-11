@@ -51,8 +51,17 @@ struct Index {
   private latestFrameWidth: number = 1280;
   private latestFrameHeight: number = 720;
 
+  private getAbilityContext(): common.UIAbilityContext | undefined {
+    const hostContext = this.getUIContext().getHostContext();
+    return hostContext ? (hostContext as common.UIAbilityContext) : undefined;
+  }
+
   async aboutToAppear(): Promise<void> {
-    const context = getContext(this) as common.UIAbilityContext;
+    const context = this.getAbilityContext();
+    if (!context) {
+      this.statusBanner = '应用上下文尚未就绪，无法初始化视觉引擎';
+      return;
+    }
     const permResult = await checkAndRequestPermissions(context);
     this.cameraGranted = permResult.cameraGranted;
     if (!permResult.cameraGranted) {
@@ -153,7 +162,11 @@ struct Index {
       return;
     }
     if (!this.cameraGranted) {
-      const context = getContext(this) as common.UIAbilityContext;
+      const context = this.getAbilityContext();
+      if (!context) {
+        this.statusBanner = '应用上下文尚未就绪，无法申请相机权限';
+        return;
+      }
       const perm = await checkAndRequestPermissions(context);
       this.cameraGranted = perm.cameraGranted;
       if (!perm.cameraGranted) {
@@ -179,7 +192,11 @@ struct Index {
     if (!this.pipeline) {
       return;
     }
-    const context = getContext(this) as common.UIAbilityContext;
+    const context = this.getAbilityContext();
+    if (!context) {
+      this.statusBanner = '应用上下文尚未就绪，无法打开文件选择器';
+      return;
+    }
     const uri = await VideoFileFrameSource.pickLocalVideoUri(context);
     if (!uri) {
       return;
