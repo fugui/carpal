@@ -68,7 +68,7 @@ export function encodeFloat32ToFloat16(input: Float32Array): Uint16Array {
       out[i] = 0x7e00;
       continue;
     }
-    const signBit = val < 0 || Object.is(val, -0) ? 0x8000 : 0;
+    const signBit = val < 0 || (val === 0 && 1 / val < 0) ? 0x8000 : 0;
     const absVal = Math.abs(val);
     if (absVal === 0) {
       out[i] = signBit;
