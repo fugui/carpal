@@ -33,6 +33,7 @@ export interface VehicleOcrRunResult {
   rawLines: string[];
   sourceTag: string;
   cropDesc: string;
+  ocrCallsUsed: number;
 }
 
 interface NativeTailOcrResult {
@@ -140,15 +141,27 @@ export class OcrEngine implements IOcrEngine {
     frameW: number,
     frameH: number,
     vehicleBox: BoundingBox,
-    allowTailFallback: boolean = true
+    allowTailFallback: boolean = true,
+    maxOcrCalls: number = 2
   ): Promise<VehicleOcrRunResult> {
+    if (maxOcrCalls <= 0) {
+      return {
+        meta: {},
+        rawLines: [],
+        sourceTag: '',
+        cropDesc: '',
+        ocrCallsUsed: 0
+      };
+    }
+
     const tailBox = computeTailCropBox(vehicleBox, frameW, frameH, 0.35, 24);
     if (!tailBox) {
       return {
         meta: {},
         rawLines: [],
         sourceTag: '',
-        cropDesc: ''
+        cropDesc: '',
+        ocrCallsUsed: 0
       };
     }
 
@@ -157,9 +170,11 @@ export class OcrEngine implements IOcrEngine {
     let sourceTag = '';
     let cropDesc = '';
     let ranRoiOcr = false;
+    let ocrCallsUsed = 0;
 
     // 阶段 A：车牌颜色 ROI 精裁（JS 仅拷贝极小区域 + LUT 对比度拉伸，缩放走原生 C++ scale）
     const roiCandidate = locatePlateRoiInBgra(bgraPixels, frameW, frameH, tailBox);
+    const isGreenEvHint = roiCandidate !== null && roiCandidate.colorKind === 'GREEN_EV';
     if (roiCandidate) {
       const compactCrop = extractCompactOcrRgba(
         bgraPixels,
@@ -175,12 +190,13 @@ export class OcrEngine implements IOcrEngine {
       );
       if (compactCrop) {
         ranRoiOcr = true;
+        ocrCallsUsed += 1;
         cropDesc = `${compactCrop.cropWidth}x${compactCrop.cropHeight}->x${compactCrop.recommendedScale.toFixed(1)}`;
         const roiLines = await this.recognizeCompactCrop(compactCrop);
         for (let i = 0; i < roiLines.length; i++) {
           mergedLines.push(roiLines[i]);
         }
-        const roiMeta = this.extractVehicleMeta(roiLines);
+        const roiMeta = this.extractVehicleMeta(roiLines, isGreenEvHint);
         if (roiMeta.brandModel) {
           bestMeta.brandModel = roiMeta.brandModel;
         }
@@ -191,33 +207,36 @@ export class OcrEngine implements IOcrEngine {
             meta: bestMeta,
             rawLines: mergedLines,
             sourceTag: sourceTag,
-            cropDesc: cropDesc
+            cropDesc: cropDesc,
+            ocrCallsUsed: ocrCallsUsed
           };
         }
       }
     }
 
-    // 若阶段 A 已执行 ROI OCR 却未识别出车牌，中远景小车跳过车尾二次 OCR 避免成倍拖慢帧率
-    if (ranRoiOcr && !allowTailFallback) {
+    // 若已耗尽本车调用配额，或已执行 ROI OCR 却未识别出车牌且不允许二次兜底，则直接返回
+    if (ocrCallsUsed >= maxOcrCalls || (ranRoiOcr && !allowTailFallback)) {
       return {
         meta: bestMeta,
         rawLines: mergedLines,
         sourceTag: sourceTag,
-        cropDesc: cropDesc
+        cropDesc: cropDesc,
+        ocrCallsUsed: ocrCallsUsed
       };
     }
 
     // 阶段 B：大车尾或未命中 ROI 时走原生 C++ 裁剪 + 原生 C++ scale（零 JS 大图像素循环）
     const tailResult = await this.cropTailWithNativeScale(framePixelMap, tailBox, frameW, frameH);
     if (tailResult) {
+      ocrCallsUsed += 1;
       cropDesc = tailResult.cropDesc;
       const tailLines = tailResult.lines;
       for (let i = 0; i < tailLines.length; i++) {
         mergedLines.push(tailLines[i]);
       }
-      const tailMeta = this.extractVehicleMeta(tailLines);
+      const tailMeta = this.extractVehicleMeta(tailLines, isGreenEvHint);
       if (!tailMeta.plateInfo && mergedLines.length > tailLines.length) {
-        const combinedMeta = this.extractVehicleMeta(mergedLines);
+        const combinedMeta = this.extractVehicleMeta(mergedLines, isGreenEvHint);
         if (combinedMeta.plateInfo) {
           tailMeta.plateInfo = combinedMeta.plateInfo;
         }
@@ -238,7 +257,8 @@ export class OcrEngine implements IOcrEngine {
       meta: bestMeta,
       rawLines: mergedLines,
       sourceTag: sourceTag,
-      cropDesc: cropDesc
+      cropDesc: cropDesc,
+      ocrCallsUsed: ocrCallsUsed
     };
   }
 
@@ -359,11 +379,11 @@ export class OcrEngine implements IOcrEngine {
     }
   }
 
-  extractVehicleMeta(lines: string[]): OcrVehicleMeta {
+  extractVehicleMeta(lines: string[], preferNewEnergy: boolean = false): OcrVehicleMeta {
     let plateInfo: LicensePlateInfo | undefined = undefined;
 
     for (let i = 0; i < lines.length; i++) {
-      const parsed = parseLicensePlate(lines[i]);
+      const parsed = parseLicensePlate(lines[i], preferNewEnergy);
       if (parsed) {
         plateInfo = parsed;
         break;
@@ -374,7 +394,7 @@ export class OcrEngine implements IOcrEngine {
     if (!plateInfo && lines.length >= 2) {
       for (let i = 0; i < lines.length - 1; i++) {
         const combined = `${lines[i]}${lines[i + 1]}`;
-        const parsed = parseLicensePlate(combined);
+        const parsed = parseLicensePlate(combined, preferNewEnergy);
         if (parsed) {
           plateInfo = parsed;
           break;
@@ -386,7 +406,7 @@ export class OcrEngine implements IOcrEngine {
     if (!plateInfo && lines.length >= 3) {
       for (let i = 0; i < lines.length - 2; i++) {
         const combined = `${lines[i]}${lines[i + 1]}${lines[i + 2]}`;
-        const parsed = parseLicensePlate(combined);
+        const parsed = parseLicensePlate(combined, preferNewEnergy);
         if (parsed) {
           plateInfo = parsed;
           break;

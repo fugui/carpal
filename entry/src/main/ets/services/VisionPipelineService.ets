@@ -21,8 +21,8 @@ const DOMAIN = 0x0001;
 const TAG = 'CarPalVisionPipeline';
 const DEFAULT_MODEL_PATH = 'models/yolov8n.ms';
 const MAX_OCR_VEHICLES_PER_FRAME = 2;
+const MAX_OCR_CALLS_PER_FRAME = 2;
 const FUZZY_ENCOUNTER_WINDOW_MS = 20000;
-const PREVIEW_MAX_WIDTH_PX = 960;
 
 export type PipelineResultListener = (result: PipelineFrameResult) => void;
 export type PreviewPixelMapListener = (preview: image.PixelMap) => void;
@@ -209,12 +209,15 @@ export class VisionPipelineService {
     const bgraPixels = await this.readFrameBgraPixels(pixelMap, frameW, frameH);
     const readMs = Date.now() - readStartMs;
 
-    // 本地录像模式下通过原生 C++ ImageKit.scale 快速生成轻量预览图给 UI（由 UI 接管并释放旧帧）
+    // 本地录像模式下直接封装 BGRA 缓冲为不可变预览图交由 Image 组件 GPU 缩放（省去 8.3MB 拷贝与 CPU scale）
+    let prevMs = 0;
     if (sourceType === 'VIDEO_FILE' && this.previewPixelMapListener && bgraPixels) {
+      const prevStartMs = Date.now();
       const previewCopy = await this.createPreviewFromBgra(bgraPixels, frameW, frameH);
       if (previewCopy) {
         this.previewPixelMapListener(previewCopy);
       }
+      prevMs = Date.now() - prevStartMs;
     }
 
     let detections: DetectionResult[] = [];
@@ -249,19 +252,22 @@ export class VisionPipelineService {
         let firstSourceTag = '';
         let firstRawOcrSnippet = '';
         let lastCropInfo = '';
+        let remainingCalls = MAX_OCR_CALLS_PER_FRAME;
 
-        for (let i = 0; i < prioritizedCandidates.length; i++) {
+        for (let i = 0; i < prioritizedCandidates.length && remainingCalls > 0; i++) {
           const target = prioritizedCandidates[i];
           const boxWidth = target.boundingBox.right - target.boundingBox.left;
-          const allowTailFallback = boxWidth >= frameW * 0.16;
+          const allowTailFallback = boxWidth >= frameW * 0.16 && remainingCalls >= 2;
           const ocrOutcome: VehicleOcrRunResult = await this.ocrEngine.recognizeVehicleFromBgra(
             pixelMap,
             bgraPixels,
             frameW,
             frameH,
             target.boundingBox,
-            allowTailFallback
+            allowTailFallback,
+            remainingCalls
           );
+          remainingCalls = Math.max(0, remainingCalls - ocrOutcome.ocrCallsUsed);
           if (ocrOutcome.cropDesc) {
             lastCropInfo = ocrOutcome.cropDesc;
           }
@@ -321,7 +327,7 @@ export class VisionPipelineService {
 
     this.updateEncounterRecords(detections, timestamp, sourceType);
     const latencyMs = Date.now() - startMs;
-    frameStatusMessage = `${frameStatusMessage} | 读${readMs}+检${detMs}+OCR${ocrMs}ms`;
+    frameStatusMessage = `${frameStatusMessage} | 读${readMs}+预${prevMs}+检${detMs}+OCR${ocrMs}ms`;
 
     if (this.resultListener) {
       this.resultListener({
@@ -455,7 +461,19 @@ export class VisionPipelineService {
   private getSortedEncounters(): EncounterRecord[] {
     const list: EncounterRecord[] = [];
     this.encounterMap.forEach((value: EncounterRecord) => {
-      list.push(value);
+      list.push({
+        id: value.id,
+        tripId: value.tripId,
+        plateNo: value.plateNo,
+        brandModel: value.brandModel,
+        firstSeenAt: value.firstSeenAt,
+        lastSeenAt: value.lastSeenAt,
+        durationSec: value.durationSec,
+        roadName: value.roadName,
+        latitude: value.latitude,
+        longitude: value.longitude,
+        snapshotPath: value.snapshotPath
+      });
     });
     list.sort((a: EncounterRecord, b: EncounterRecord) => b.lastSeenAt - a.lastSeenAt);
     return list;
@@ -496,25 +514,21 @@ export class VisionPipelineService {
       return null;
     }
     try {
-      const previewBuffer = bgraPixels.buffer.slice(
-        bgraPixels.byteOffset,
-        bgraPixels.byteOffset + width * height * 4
-      );
-      const preview = await image.createPixelMap(previewBuffer, {
-        editable: width > PREVIEW_MAX_WIDTH_PX,
+      const expectedBytes = width * height * 4;
+      const previewBuffer =
+        bgraPixels.byteOffset === 0 && bgraPixels.byteLength === expectedBytes &&
+        bgraPixels.buffer.byteLength === expectedBytes
+          ? bgraPixels.buffer
+          : bgraPixels.buffer.slice(
+              bgraPixels.byteOffset,
+              bgraPixels.byteOffset + expectedBytes
+            );
+      return await image.createPixelMap(previewBuffer, {
+        editable: false,
         srcPixelFormat: image.PixelMapFormat.BGRA_8888,
         pixelFormat: image.PixelMapFormat.BGRA_8888,
         size: { width: width, height: height }
       });
-      if (width > PREVIEW_MAX_WIDTH_PX) {
-        const ratio = PREVIEW_MAX_WIDTH_PX / width;
-        try {
-          await preview.scale(ratio, ratio);
-        } catch (_scaleErr) {
-          // 忽略预览缩放异常，保留原始尺寸展示
-        }
-      }
-      return preview;
     } catch (_err) {
       return null;
     }

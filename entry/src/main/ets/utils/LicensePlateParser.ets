@@ -34,6 +34,11 @@ const CITY_8_TO_B_REGEX = new RegExp(
   'g'
 );
 
+/** 绿牌颜色强提示下：第3位新能源标识 D 常被斜视 OCR 误识为 C/0/O/Q 的 8 位正则 */
+const GREEN_EV_THIRD_D_REGEX = new RegExp(
+  `([${PROVINCE_PREFIXES}][A-HJ-NP-Z])[C0OQ]([A-HJ-NP-Z0-9]{5})`
+);
+
 function buildProvinceCorrectionMap(): Map<string, string> {
   const map = new Map<string, string>();
   map.set('粵', '粤');
@@ -147,14 +152,70 @@ function repairCityEightConfusion(cleaned: string): string {
   );
 }
 
+function matchGreenEvWithThirdDHint(candidate: string): LicensePlateInfo | null {
+  const m = candidate.match(GREEN_EV_THIRD_D_REGEX);
+  if (m && m[1] && m[2]) {
+    return {
+      plateNo: `${m[1]}D${m[2]}`,
+      plateType: PlateType.NEW_ENERGY,
+      confidence: 0.78
+    };
+  }
+  return null;
+}
+
 /**
  * 从单条或多条 OCR 识别文本中提取合法的中国内地车牌号。
- * 优先匹配 8 位新能源车牌，避免被 7 位普通规则截断。
+ * 优先匹配 8 位新能源车牌，避免被 7 位普通规则截断；
+ * 当传入绿牌颜色强提示（preferNewEnergy=true）且常规新能源未命中时，
+ * 优先修复倾斜绿牌第 3 位 D->C/0/O/Q 误识，防止被截断成 7 位蓝牌。
  */
-export function parseLicensePlate(rawText: string): LicensePlateInfo | null {
+export function parseLicensePlate(
+  rawText: string,
+  preferNewEnergy: boolean = false
+): LicensePlateInfo | null {
   const cleaned = normalizeOcrText(rawText);
   if (cleaned.length < 7) {
     return null;
+  }
+
+  if (preferNewEnergy) {
+    const evDirect = cleaned.match(NEW_ENERGY_PLATE_REGEX);
+    if (evDirect && evDirect[1]) {
+      return {
+        plateNo: evDirect[1],
+        plateType: PlateType.NEW_ENERGY,
+        confidence: 0.9
+      };
+    }
+    const evRepairedSuffix = repairPlateSuffixConfusions(cleaned);
+    const evSuffixMatch = evRepairedSuffix.match(NEW_ENERGY_PLATE_REGEX);
+    if (evSuffixMatch && evSuffixMatch[1]) {
+      return {
+        plateNo: evSuffixMatch[1],
+        plateType: PlateType.NEW_ENERGY,
+        confidence: 0.85
+      };
+    }
+    const evRepairedProv = repairPlateSuffixConfusions(repairProvincePrefixConfusions(cleaned));
+    const evProvMatch = evRepairedProv.match(NEW_ENERGY_PLATE_REGEX);
+    if (evProvMatch && evProvMatch[1]) {
+      return {
+        plateNo: evProvMatch[1],
+        plateType: PlateType.NEW_ENERGY,
+        confidence: 0.82
+      };
+    }
+    const evHintDirect = matchGreenEvWithThirdDHint(evRepairedProv);
+    if (evHintDirect) {
+      return evHintDirect;
+    }
+    const evHintCity = matchGreenEvWithThirdDHint(
+      repairPlateSuffixConfusions(repairCityEightConfusion(repairProvincePrefixConfusions(cleaned)))
+    );
+    if (evHintCity) {
+      return evHintCity;
+    }
   }
 
   const direct = matchPlateDirect(cleaned, 0.9, 0.85);

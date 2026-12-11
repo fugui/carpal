@@ -407,9 +407,14 @@ export class VehicleDetector implements IVehicleDetector {
     }
 
     const devId = selectedDevice.deviceID();
-    this.nnrtDeviceInfo = foundAccelerator
-      ? `NPU#${devId.toString()}`
-      : `NNRt#${devId.toString()}`;
+    this.nnrtDeviceInfo = foundAccelerator ? 'NPU' : 'NNRt';
+    hilog.info(
+      DOMAIN,
+      TAG,
+      '选定 NNRt 设备: %{public}s (deviceID=%{public}s)',
+      this.nnrtDeviceInfo,
+      devId.toString()
+    );
 
     const msContext: mindSporeLite.Context = {};
     msContext.target = ['nnrt', 'cpu'];

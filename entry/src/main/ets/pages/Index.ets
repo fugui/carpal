@@ -591,7 +591,9 @@ struct Index {
                 .backgroundColor($r('app.color.hud_surface'))
                 .borderRadius(8)
               }
-            }, (item: EncounterRecord) => `${item.tripId}_${item.plateNo}_${item.firstSeenAt}`)
+            }, (item: EncounterRecord) =>
+              `${item.tripId}_${item.plateNo}_${item.firstSeenAt}_${item.durationSec}_${item.brandModel}`
+            )
           }
           .width('100%')
           .layoutWeight(1)

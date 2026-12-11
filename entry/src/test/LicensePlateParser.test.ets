@@ -84,5 +84,25 @@ export default function licensePlateParserTest(): void {
       expect(parseLicensePlate('奥迪Q5L')).assertNull();
       expect(parseLicensePlate('粤O12345')).assertNull();
     });
+
+    it('parse_repairs_tilted_green_ev_third_d_confusion_only_when_hinted', 0, () => {
+      // 无绿牌颜色提示时，不盲目改动第 3 位 C，仍匹配为 7 位普通牌
+      const withoutHint = parseLicensePlate('粤BCV0678', false);
+      expect(withoutHint !== null).assertTrue();
+      expect(withoutHint?.plateNo).assertEqual('粤BCV067');
+      expect(withoutHint?.plateType).assertEqual(PlateType.STANDARD_BLUE_YELLOW);
+
+      // 命中绿牌颜色强提示时，定向修复第 3 位 C/0/O/Q -> D，还原 8 位新能源绿牌
+      const withHint = parseLicensePlate('粤BCV0678', true);
+      expect(withHint !== null).assertTrue();
+      expect(withHint?.plateNo).assertEqual('粤BDV0678');
+      expect(withHint?.plateType).assertEqual(PlateType.NEW_ENERGY);
+
+      // 合法 7 位普通牌即使在误触发提示时也不强行凑 8 位
+      const std7WithHint = parseLicensePlate('粤BCV067', true);
+      expect(std7WithHint !== null).assertTrue();
+      expect(std7WithHint?.plateNo).assertEqual('粤BCV067');
+      expect(std7WithHint?.plateType).assertEqual(PlateType.STANDARD_BLUE_YELLOW);
+    });
   });
 }

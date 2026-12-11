@@ -8,6 +8,7 @@ interface TrackEntry {
   boundingBox: BoundingBox;
   lastSeenAt: number;
   lastOcrAt: number;
+  consecutiveMisses: number;
   plateVotes: Map<string, number>;
   plateCandidates: Map<string, LicensePlateInfo>;
   confirmedPlate?: LicensePlateInfo;
@@ -17,7 +18,9 @@ interface TrackEntry {
 
 const DEFAULT_MAX_STALE_MS = 3000;
 const DEFAULT_MIN_MATCH_IOU = 0.20;
-const DEFAULT_REVERIFY_INTERVAL_MS = 2500;
+const DEFAULT_REVERIFY_INTERVAL_MS = 6000;
+const MISS_BACKOFF_SHORT_MS = 1500;
+const MISS_BACKOFF_LONG_MS = 3000;
 const CONFIRMED_VOTE_THRESHOLD = 2;
 
 /**
@@ -100,6 +103,7 @@ export class VehicleTracker {
           boundingBox: det.boundingBox,
           lastSeenAt: timestamp,
           lastOcrAt: 0,
+          consecutiveMisses: 0,
           plateVotes: new Map<string, number>(),
           plateCandidates: new Map<string, LicensePlateInfo>(),
           confirmedVoteCount: 0
@@ -131,17 +135,24 @@ export class VehicleTracker {
 
   /**
    * 判断该轨迹在当前时间戳是否需要执行 OCR：
-   * 未稳定确认前每帧优先识别；已稳定确认（>=2票）后按间隔复核，释放算力给未识别车辆。
+   * - 已稳定确认（>=2票）按长间隔复核；
+   * - 连续多次未识别（如远景或被遮挡）执行退避冷却，释放算力给近景未识别车辆。
    */
   shouldRunOcr(trackId: number, timestamp: number): boolean {
     const entry = this.tracks.get(trackId);
     if (!entry) {
       return true;
     }
-    if (entry.confirmedVoteCount < CONFIRMED_VOTE_THRESHOLD) {
-      return true;
+    if (entry.confirmedVoteCount >= CONFIRMED_VOTE_THRESHOLD) {
+      return Math.abs(timestamp - entry.lastOcrAt) >= this.reverifyIntervalMs;
     }
-    return Math.abs(timestamp - entry.lastOcrAt) >= this.reverifyIntervalMs;
+    if (entry.consecutiveMisses >= 3) {
+      return Math.abs(timestamp - entry.lastOcrAt) >= MISS_BACKOFF_LONG_MS;
+    }
+    if (entry.consecutiveMisses >= 2) {
+      return Math.abs(timestamp - entry.lastOcrAt) >= MISS_BACKOFF_SHORT_MS;
+    }
+    return true;
   }
 
   hasConfirmedPlate(trackId: number): boolean {
@@ -173,8 +184,11 @@ export class VehicleTracker {
     }
 
     if (!plateInfo) {
+      entry.consecutiveMisses += 1;
       return entry.confirmedPlate;
     }
+
+    entry.consecutiveMisses = 0;
 
     const plateNo = plateInfo.plateNo;
     const prevVotes = entry.plateVotes.get(plateNo) ?? 0;

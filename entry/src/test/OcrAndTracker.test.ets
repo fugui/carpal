@@ -333,5 +333,50 @@ export default function ocrAndTrackerTest(): void {
         expect(largeCompact.height <= 340).assertTrue();
       }
     });
+
+    it('vehicle_tracker_applies_miss_backoff_and_resets_on_plate_hit', 0, () => {
+      const tracker = new VehicleTracker(4000, 0.2, 6000);
+      const det: DetectionResult[] = [
+        {
+          trackId: 0,
+          category: VehicleCategory.CAR,
+          confidence: 0.55,
+          boundingBox: { left: 400, top: 280, right: 490, bottom: 350 },
+          rawOcrTexts: []
+        }
+      ];
+
+      tracker.updateDetections(det, 1000);
+      expect(tracker.shouldRunOcr(1, 1000)).assertTrue();
+
+      // 连续 2 次 OCR 未命中：第 2 次后触发 1500ms 退避冷却
+      tracker.recordOcrResult(1, 1000);
+      expect(tracker.shouldRunOcr(1, 1400)).assertTrue();
+      tracker.recordOcrResult(1, 1400);
+      expect(tracker.shouldRunOcr(1, 2000)).assertFalse();
+      expect(tracker.shouldRunOcr(1, 2950)).assertTrue();
+
+      // 第 3 次仍未命中：拉长至 3000ms 冷却
+      tracker.recordOcrResult(1, 2950);
+      expect(tracker.shouldRunOcr(1, 4500)).assertFalse();
+      expect(tracker.shouldRunOcr(1, 6000)).assertTrue();
+
+      // 一旦命中车牌，立即清零退避计数以便下一帧尽快拿到第 2 票确认
+      tracker.recordOcrResult(1, 6000, {
+        plateNo: '粤BFH3942',
+        plateType: PlateType.NEW_ENERGY,
+        confidence: 0.9
+      });
+      expect(tracker.shouldRunOcr(1, 6400)).assertTrue();
+
+      // 拿到第 2 票确认后，进入 6000ms 长间隔复核
+      tracker.recordOcrResult(1, 6400, {
+        plateNo: '粤BFH3942',
+        plateType: PlateType.NEW_ENERGY,
+        confidence: 0.9
+      });
+      expect(tracker.shouldRunOcr(1, 9000)).assertFalse();
+      expect(tracker.shouldRunOcr(1, 12500)).assertTrue();
+    });
   });
 }
