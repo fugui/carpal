@@ -193,15 +193,20 @@ export class NativeVisionBridge {
     );
     if (outputFp16) {
       const fp16 = encodeFloat32ToFloat16(prepared.data);
-      return {
-        buffer: fp16.buffer,
+      const res: NativePreparedTensor = {
+        buffer: fp16.buffer.slice(fp16.byteOffset, fp16.byteOffset + fp16.byteLength),
         usedNative: false
       };
+      return res;
     }
-    return {
-      buffer: prepared.data.buffer,
+    const res: NativePreparedTensor = {
+      buffer: prepared.data.buffer.slice(
+        prepared.data.byteOffset,
+        prepared.data.byteOffset + prepared.data.byteLength
+      ),
       usedNative: false
     };
+    return res;
   }
 
   static decodeRawHeadsWithDiagnostics(

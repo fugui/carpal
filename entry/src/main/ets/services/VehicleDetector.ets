@@ -220,6 +220,7 @@ export class VehicleDetector implements IVehicleDetector {
       this.ensureReusableInputBuffer()
     );
 
+    let usedNativePre = prepared.usedNative;
     let runResult: PredictRunResult | undefined = undefined;
     let firstErrorReason = '';
 
@@ -257,6 +258,7 @@ export class VehicleDetector implements IVehicleDetector {
         this.inputExpectsFp16,
         this.ensureReusableInputBuffer()
       );
+      usedNativePre = cpuPrepared.usedNative;
       runResult = await this.runModelPredict(cpuPrepared.buffer, srcWidth, srcHeight);
     }
 
@@ -264,7 +266,7 @@ export class VehicleDetector implements IVehicleDetector {
       return [];
     }
 
-    this.lastNativeUsed = prepared.usedNative && runResult.usedNative;
+    this.lastNativeUsed = usedNativePre && runResult.usedNativeDecode;
     const diag = runResult.diagnostics;
     const maxScorePct = Math.round(diag.maxVehicleScore * 100);
     const suffix = diag.isDegenerate ? ` (${diag.reason})` : '';
