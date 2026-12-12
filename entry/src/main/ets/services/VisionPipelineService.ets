@@ -62,7 +62,6 @@ export class VisionPipelineService {
   private snapshotStore: SnapshotStore;
   private settingsStore: SettingsStore = new SettingsStore();
   private hasStartedTrip: boolean = false;
-  private closedTripId: string = '';
   private repository: CarPalRepository = new CarPalRepository();
   private persistChain: Promise<void> = Promise.resolve();
   private lastPersistAt: Map<number, number> = new Map<number, number>();
@@ -167,13 +166,18 @@ export class VisionPipelineService {
   }
 
   async startCamera(): Promise<void> {
-    await this.stopActiveSource();
-    this.clearSessionEncounters();
-    this.activeSourceType = 'LIVE_CAMERA';
-    this.hasStartedTrip = true;
-    this.activeTripId = `cam_${Date.now()}`;
+    if (!this.hasStartedTrip || this.activeSourceType !== 'LIVE_CAMERA') {
+      await this.stopActiveSource();
+      this.clearSessionEncounters();
+      this.activeSourceType = 'LIVE_CAMERA';
+      this.activeTripId = `cam_${Date.now()}`;
+      this.hasStartedTrip = true;
+    }
     this.appliedCameraIntervalMs = CAMERA_BASE_SAMPLING_MS;
     this.cameraService.setSamplingInterval(CAMERA_BASE_SAMPLING_MS);
+    await this.cameraService.start(async (pixelMap: image.PixelMap, timestamp: number) => {
+      await this.processFrame(pixelMap, timestamp, 'LIVE_CAMERA');
+    });
     this.locationService.startTracking((snapshot: LocationSnapshot) => {
       // 车速驱动动态抽帧：红灯/堵车降频，起步后恢复
       const target = computeSamplingIntervalMs(snapshot.speedKmh, CAMERA_BASE_SAMPLING_MS);
@@ -181,9 +185,6 @@ export class VisionPipelineService {
         this.appliedCameraIntervalMs = target;
         this.cameraService.setSamplingInterval(target);
       }
-    });
-    await this.cameraService.start(async (pixelMap: image.PixelMap, timestamp: number) => {
-      await this.processFrame(pixelMap, timestamp, 'LIVE_CAMERA');
     });
   }
 
@@ -230,12 +231,16 @@ export class VisionPipelineService {
     await this.videoSource.seekTo(timeMs);
   }
 
-  async stopActiveSource(): Promise<void> {
+  async suspendCamera(): Promise<void> {
     this.locationService.stopTracking();
-    this.closeActiveTrip();
     await this.cameraService.stop();
-    await this.videoSource.stop();
     this.tracker.reset();
+  }
+
+  async stopActiveSource(): Promise<void> {
+    await this.suspendCamera();
+    await this.videoSource.stop();
+    this.closeActiveTrip();
   }
 
   clearSessionEncounters(): void {
@@ -527,10 +532,10 @@ export class VisionPipelineService {
   /** 结束当前行程：写入结束时间（异步串行，失败仅记日志） */
   private closeActiveTrip(): void {
     const tripId = this.activeTripId;
-    if (!this.hasStartedTrip || this.closedTripId === tripId) {
+    if (!this.hasStartedTrip) {
       return;
     }
-    this.closedTripId = tripId;
+    this.hasStartedTrip = false;
     const endTime = Date.now();
     this.persistChain = this.persistChain.then(async () => {
       try {

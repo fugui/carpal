@@ -99,3 +99,8 @@
 | `2002` | `ERR_OCR_UNAVAILABLE` | `CoreVisionKit` OCR 调用异常 | 跳过当前帧 OCR，不阻塞相机预览 |
 | `3001` | `ERR_RDB_INIT_FAILED` | `relationalStore` 初始化或迁移失败 | 抛出致命错误并阻断写操作防止损坏数据 |
 | `4001` | `ERR_THERMAL_SUSPENDED` | 设备过热触发推理熔断 | 暂停 AI 推理并向 UI 发送 `HOT_SUSPENDED` 横幅 |
+
+## 实时相机生命周期
+
+- `VisionPipelineService.suspendCamera()` 异步停止定位、双流和短期追踪，保留同行记录与行程 ID。
+- `startCamera()` 在尚未结束的相机行程内恢复采集。手动停止、切换帧源或退出仍由 `stopActiveSource()` 结束行程。

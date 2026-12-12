@@ -10,6 +10,7 @@ import {
   VideoPlaybackMode,
   VideoSourceType
 } from '../models/CarPalTypes';
+import { CameraLifecycle, cameraTarget } from '../utils/CameraLifecycle';
 import { computePreviewFitRect, FitRect } from '../utils/CameraOrientation';
 import { checkAndRequestPermissions } from '../services/PermissionHelper';
 import { PipelineFrameResult } from '../services/ServiceContracts';
@@ -59,6 +60,17 @@ struct Index {
 
   private pipeline: VisionPipelineService | undefined = undefined;
   private surfaceId: string = '';
+  private pageVisible: boolean = false;
+  private disposed: boolean = false;
+  private cameraWanted: boolean = true;
+  private cameraLife: CameraLifecycle = new CameraLifecycle(
+    (id: string) => this.startLiveCamera(id),
+    async () => {
+      if (this.pipeline) {
+        await this.pipeline.suspendCamera();
+      }
+    }
+  );
   @State private previewAreaW: number = 0;
   @State private previewAreaH: number = 0;
   private canvasWidth: number = 0;
@@ -79,6 +91,9 @@ struct Index {
       return;
     }
     const permResult = await checkAndRequestPermissions(context);
+    if (this.disposed) {
+      return;
+    }
     this.cameraGranted = permResult.cameraGranted;
     if (!permResult.cameraGranted) {
       this.statusBanner = '未授予相机权限：请开启相机权限，或使用“导入录像”离线调试';
@@ -97,26 +112,46 @@ struct Index {
     });
 
     await service.init();
+    if (this.disposed) {
+      await service.release();
+      return;
+    }
     this.pipeline = service;
     this.snapshotEnabled = service.isSnapshotEnabled();
     this.backendLabel = service.getDetectorBackendLabel();
     if (permResult.cameraGranted) {
       this.statusBanner = service.getModelStatusMessage();
-      if (this.surfaceId && this.activeSourceType === 'LIVE_CAMERA' && !this.isRunning) {
-        await this.startLiveCamera();
-      }
+      this.syncCamera();
     }
   }
 
+  onPageHide(): void {
+    this.pageVisible = false;
+    this.syncCamera();
+  }
+
+  onPageShow(): void {
+    this.pageVisible = true;
+    this.syncCamera();
+  }
+
   async aboutToDisappear(): Promise<void> {
-    if (this.pipeline) {
-      await this.pipeline.release();
+    this.disposed = true;
+    this.pageVisible = false;
+    const service = this.pipeline;
+    if (service) {
+      this.syncCamera();
+      await this.cameraLife.enqueue(() => service.release());
       this.pipeline = undefined;
     }
     this.releaseCurrentPreviewPixelMap();
   }
 
   private handlePipelineResult(result: PipelineFrameResult): void {
+    if (this.disposed || result.sourceType !== this.activeSourceType ||
+      (result.sourceType === 'LIVE_CAMERA' && !this.isRunning)) {
+      return;
+    }
     this.latestDetections = result.detections;
     this.detectedCount = result.detections.length;
     if (this.pipeline) {
@@ -280,34 +315,54 @@ struct Index {
     }
   }
 
-  private async startLiveCamera(): Promise<void> {
-    if (!this.pipeline || !this.surfaceId || !this.cameraGranted) {
-      return;
-    }
-    try {
-      await this.pipeline.bindCameraPreview(this.surfaceId);
-      await this.pipeline.startCamera();
-      this.activeSourceType = 'LIVE_CAMERA';
-      this.isRunning = true;
-      this.currentRoad = '后置相机实时识别';
-      this.statusBanner = this.pipeline.getModelStatusMessage();
-    } catch (error) {
-      const err = error as Error;
-      this.isRunning = false;
-      this.statusBanner = `相机启动失败: ${err.message}`;
-    }
+  private desiredSurface(): string {
+    return cameraTarget(this.pageVisible && !this.disposed, this.cameraWanted,
+      this.cameraGranted, this.activeSourceType, this.surfaceId);
   }
 
-  private async toggleLiveCamera(): Promise<void> {
+  private syncCamera(): void {
     if (!this.pipeline) {
       return;
     }
-    if (this.activeSourceType === 'LIVE_CAMERA' && this.isRunning) {
-      await this.pipeline.stopActiveSource();
+    const target = this.desiredSurface();
+    if (!target && !this.disposed && this.activeSourceType === 'LIVE_CAMERA') {
       this.isRunning = false;
       this.latestDetections = [];
       this.detectedCount = 0;
       this.redrawDetectionOverlay();
+    }
+    this.cameraLife.update(target).catch((err: Error) => {
+      if (target && target === this.desiredSurface()) {
+        this.isRunning = false;
+        this.statusBanner = `相机启动失败，请点击实时相机重试: ${err.message}`;
+      }
+    });
+  }
+
+  private async startLiveCamera(surfaceId: string): Promise<void> {
+    const service = this.pipeline;
+    if (!service) {
+      return;
+    }
+    await service.bindCameraPreview(surfaceId);
+    await service.startCamera();
+    await service.setCameraZoom(this.zoomRatio);
+    if (surfaceId === this.desiredSurface()) {
+      this.isRunning = true;
+      this.currentRoad = '后置相机实时识别';
+      this.statusBanner = service.getModelStatusMessage();
+    }
+  }
+
+  private async toggleLiveCamera(): Promise<void> {
+    const service = this.pipeline;
+    if (!service || this.disposed) {
+      return;
+    }
+    if (this.activeSourceType === 'LIVE_CAMERA' && this.isRunning) {
+      this.cameraWanted = false;
+      this.syncCamera();
+      await this.cameraLife.enqueue(() => service.stopActiveSource());
       return;
     }
     if (!this.cameraGranted) {
@@ -323,11 +378,10 @@ struct Index {
         return;
       }
     }
+    this.cameraWanted = true;
     this.activeSourceType = 'LIVE_CAMERA';
     this.releaseCurrentPreviewPixelMap();
-    if (this.surfaceId) {
-      await this.startLiveCamera();
-    }
+    this.syncCamera();
   }
 
   private async switchZoom(targetZoom: number): Promise<void> {
@@ -347,30 +401,37 @@ struct Index {
       return;
     }
     const uri = await VideoFileFrameSource.pickLocalVideoUri(context);
-    if (!uri) {
+    const service = this.pipeline;
+    if (!uri || !service || this.disposed) {
       return;
     }
+    this.activeSourceType = 'VIDEO_FILE';
+    this.surfaceId = '';
+    this.syncCamera();
+    this.isRunning = false;
+    this.isVideoPaused = false;
+    this.latestDetections = [];
+    this.detectedCount = 0;
+    this.redrawDetectionOverlay();
 
-    try {
-      await this.pipeline.stopActiveSource();
-      this.activeSourceType = 'VIDEO_FILE';
-      this.surfaceId = '';
-      this.isVideoPaused = false;
-      this.latestDetections = [];
-      this.detectedCount = 0;
-      this.redrawDetectionOverlay();
-
-      const meta = await this.pipeline.openAndStartVideo(uri, this.videoMode);
-      this.videoDurationMs = meta.durationMs;
-      this.videoCurrentMs = 0;
-      this.isRunning = true;
-      this.currentRoad = '录像回放分析';
-      this.statusBanner = this.pipeline.getModelStatusMessage();
-    } catch (error) {
-      const err = error as Error;
-      this.isRunning = false;
-      this.statusBanner = `录像打开失败: ${err.message}`;
-    }
+    await this.cameraLife.enqueue(async () => {
+      if (this.disposed || this.activeSourceType !== 'VIDEO_FILE') {
+        return;
+      }
+      try {
+        const meta = await service.openAndStartVideo(uri, this.videoMode);
+        if (this.disposed || this.activeSourceType !== 'VIDEO_FILE') {
+          return;
+        }
+        this.videoDurationMs = meta.durationMs;
+        this.videoCurrentMs = 0;
+        this.isRunning = true;
+        this.currentRoad = '录像回放分析';
+        this.statusBanner = service.getModelStatusMessage();
+      } catch (error) {
+        this.statusBanner = `录像打开失败: ${(error as Error).message}`;
+      }
+    });
   }
 
   private toggleVideoPause(): void {
@@ -499,14 +560,13 @@ struct Index {
             .width(this.previewFitRect().width)
             .height(this.previewFitRect().height)
             .position({ x: this.previewFitRect().x, y: this.previewFitRect().y })
-            .onLoad(async () => {
+            .onLoad(() => {
               this.surfaceId = this.xComponentController.getXComponentSurfaceId();
-              if (this.pipeline && this.cameraGranted) {
-                await this.startLiveCamera();
-              }
+              this.syncCamera();
             })
             .onDestroy(() => {
               this.surfaceId = '';
+              this.syncCamera();
             })
         } else {
           if (this.videoPreviewPixelMap) {

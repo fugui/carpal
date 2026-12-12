@@ -44,6 +44,7 @@ export class CameraService implements ICameraService {
   private frameCallback: FrameCallback | undefined = undefined;
   private isRunning: boolean = false;
   private isFrameProcessing: boolean = false;
+  private pendingFrames: Set<Promise<void>> = new Set<Promise<void>>();
   private lastProcessedTimeMs: number = 0;
 
   constructor(context: common.UIAbilityContext) {
@@ -135,8 +136,8 @@ export class CameraService implements ICameraService {
       await input.open();
 
       const uiPreview = manager.createPreviewOutput(profile, this.previewSurfaceId);
-      const analysisPreview = manager.createPreviewOutput(profile, receiverSurfaceId);
       this.uiPreviewOutput = uiPreview;
+      const analysisPreview = manager.createPreviewOutput(profile, receiverSurfaceId);
       this.analysisPreviewOutput = analysisPreview;
 
       const session = manager.createSession(camera.SceneMode.NORMAL_VIDEO) as camera.VideoSession;
@@ -170,21 +171,18 @@ export class CameraService implements ICameraService {
   }
 
   async stop(): Promise<void> {
+    const wasRunning = this.isRunning;
     this.isRunning = false;
     this.frameCallback = undefined;
 
-    if (this.imageReceiver) {
+    const receiver = this.imageReceiver;
+    this.imageReceiver = undefined;
+    if (receiver) {
       try {
-        this.imageReceiver.off('imageArrival');
+        receiver.off('imageArrival');
       } catch (_ignore) {
         // 忽略注销监听时的状态异常
       }
-      try {
-        await this.imageReceiver.release();
-      } catch (_ignore) {
-        // 忽略释放异常
-      }
-      this.imageReceiver = undefined;
     }
 
     if (this.videoSession) {
@@ -219,6 +217,16 @@ export class CameraService implements ICameraService {
       this.analysisPreviewOutput = undefined;
     }
 
+    // 停止生产帧后，等待读图、转换和识别回调归还资源，再销毁接收器。
+    await Promise.all(Array.from(this.pendingFrames));
+    if (receiver) {
+      try {
+        await receiver.release();
+      } catch (_ignore) {
+        // 忽略释放异常
+      }
+    }
+
     if (this.cameraInput) {
       try {
         await this.cameraInput.close();
@@ -229,6 +237,9 @@ export class CameraService implements ICameraService {
     }
 
     this.isFrameProcessing = false;
+    if (wasRunning) {
+      hilog.info(DOMAIN, TAG, '相机双流已停止');
+    }
   }
 
   private pickCameraDevice(devices: camera.CameraDevice[]): camera.CameraDevice | undefined {
@@ -284,7 +295,16 @@ export class CameraService implements ICameraService {
 
   private registerImageArrival(receiver: image.ImageReceiver): void {
     receiver.on('imageArrival', () => {
-      this.handleImageArrival(receiver);
+      if (receiver !== this.imageReceiver) {
+        return;
+      }
+      const task = this.handleImageArrival(receiver).catch((err: Error) => {
+        hilog.warn(DOMAIN, TAG, '相机帧处理异常: %{public}s', err.message);
+      });
+      this.pendingFrames.add(task);
+      task.then(() => {
+        this.pendingFrames.delete(task);
+      });
     });
   }
 
@@ -312,6 +332,9 @@ export class CameraService implements ICameraService {
     }
 
     this.isFrameProcessing = true;
+    if (this.lastProcessedTimeMs === 0) {
+      hilog.info(DOMAIN, TAG, '收到相机首帧');
+    }
     this.lastProcessedTimeMs = now;
     let pixelMap: image.PixelMap | undefined = undefined;
 
