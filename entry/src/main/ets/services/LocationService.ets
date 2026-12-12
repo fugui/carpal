@@ -52,6 +52,10 @@ export class LocationService {
       return;
     }
     this.listener = onUpdate;
+    if (!canIUse('SystemCapability.Location.Location.Core')) {
+      hilog.warn(DOMAIN, TAG, '当前设备不支持定位能力');
+      return;
+    }
     const request: geoLocationManager.LocationRequest = {
       priority: geoLocationManager.LocationRequestPriority.FIRST_FIX,
       scenario: geoLocationManager.LocationRequestScenario.NAVIGATION,
@@ -75,7 +79,9 @@ export class LocationService {
       return;
     }
     try {
-      geoLocationManager.off('locationChange');
+      if (canIUse('SystemCapability.Location.Location.Core')) {
+        geoLocationManager.off('locationChange');
+      }
     } catch (error) {
       const err = error as BusinessError;
       hilog.warn(DOMAIN, TAG, '停止定位异常 code=%{public}d msg=%{public}s', err.code, err.message);
@@ -107,6 +113,12 @@ export class LocationService {
   private async resolveRoadName(latitude: number, longitude: number): Promise<void> {
     this.geocodeInFlight = true;
     try {
+      if (
+        !canIUse('SystemCapability.Location.Location.Core') ||
+        !canIUse('SystemCapability.Location.Location.Geocoder')
+      ) {
+        return;
+      }
       const request: geoLocationManager.ReverseGeoCodeRequest = {
         latitude: latitude,
         longitude: longitude,

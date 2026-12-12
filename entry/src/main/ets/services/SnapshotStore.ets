@@ -127,8 +127,12 @@ export class SnapshotStore {
   }
 
   private ensureDir(path: string): void {
-    if (!fs.accessSync(path)) {
-      fs.mkdirSync(path);
+    try {
+      if (!fs.accessSync(path)) {
+        fs.mkdirSync(path);
+      }
+    } catch (err) {
+      throw err as Error;
     }
   }
 }

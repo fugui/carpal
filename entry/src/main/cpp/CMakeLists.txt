@@ -16,3 +16,7 @@ target_include_directories(carpal_native PRIVATE
 target_link_libraries(carpal_native PUBLIC
     libace_napi.z.so
 )
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(carpal_native PRIVATE -Wno-unused-command-line-argument)
+endif()

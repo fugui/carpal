@@ -87,7 +87,10 @@ export class VideoFileFrameSource implements IVideoFileFrameSource {
       this.fileHandle = openedFile;
 
       // 1. 提取元数据后必须立即释放 extractor，禁止与 AVImageGenerator 并发共用同一 fd
-      if (canIUse('SystemCapability.Multimedia.Media.AVMetadataExtractor')) {
+      if (
+        canIUse('SystemCapability.Multimedia.Media.Core') &&
+        canIUse('SystemCapability.Multimedia.Media.AVMetadataExtractor')
+      ) {
         extractor = await media.createAVMetadataExtractor();
         extractor.fdSrc = { fd: openedFile.fd };
         const rawMeta = await extractor.fetchMetadata();
@@ -112,7 +115,10 @@ export class VideoFileFrameSource implements IVideoFileFrameSource {
       }
 
       // 2. 创建 AVImageGenerator 供后续连续按时间戳抽帧
-      if (canIUse('SystemCapability.Multimedia.Media.AVImageGenerator')) {
+      if (
+        canIUse('SystemCapability.Multimedia.Media.Core') &&
+        canIUse('SystemCapability.Multimedia.Media.AVImageGenerator')
+      ) {
         const generator = await media.createAVImageGenerator();
         generator.fdSrc = { fd: openedFile.fd };
         this.imageGenerator = generator;
@@ -263,7 +269,10 @@ export class VideoFileFrameSource implements IVideoFileFrameSource {
       let framePixelMap: image.PixelMap | undefined = undefined;
 
       try {
-        if (canIUse('SystemCapability.Multimedia.Media.AVImageGenerator')) {
+        if (
+          canIUse('SystemCapability.Multimedia.Media.Core') &&
+          canIUse('SystemCapability.Multimedia.Media.AVImageGenerator')
+        ) {
           framePixelMap = await this.imageGenerator.fetchFrameByTime(
             timeUs,
             media.AVImageQueryOptions.AV_IMAGE_QUERY_CLOSEST,

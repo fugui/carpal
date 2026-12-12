@@ -1,6 +1,13 @@
 import { relationalStore } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
-import { EncounterRecord, TripRecord, VehicleCategory, VehicleProfile } from '../models/CarPalTypes';
+import {
+  CarPalError,
+  CarPalErrorCode,
+  EncounterRecord,
+  TripRecord,
+  VehicleCategory,
+  VehicleProfile
+} from '../models/CarPalTypes';
 import { mergeVehicleProfile } from '../utils/VehicleProfileMerger';
 import { DDL_STATEMENTS, RDB_NAME } from './CarPalSchema';
 
@@ -15,11 +22,18 @@ export class CarPalRepository {
       name: RDB_NAME,
       securityLevel: relationalStore.SecurityLevel.S1
     };
-    const store = await relationalStore.getRdbStore(context, config);
-    for (let i = 0; i < DDL_STATEMENTS.length; i++) {
-      await store.executeSql(DDL_STATEMENTS[i]);
+    try {
+      const store = await relationalStore.getRdbStore(context, config);
+      for (let i = 0; i < DDL_STATEMENTS.length; i++) {
+        await store.executeSql(DDL_STATEMENTS[i]);
+      }
+      this.store = store;
+    } catch (err) {
+      throw new CarPalError(
+        CarPalErrorCode.ERR_RDB_INIT_FAILED,
+        `RDB 初始化失败: ${(err as Error).message}`
+      );
     }
-    this.store = store;
   }
 
   isReady(): boolean {
@@ -35,7 +49,11 @@ export class CarPalRepository {
       'start_road': trip.startRoad,
       'end_road': trip.endRoad
     };
-    await store.insert('trips', bucket, relationalStore.ConflictResolution.ON_CONFLICT_IGNORE);
+    try {
+      await store.insert('trips', bucket, relationalStore.ConflictResolution.ON_CONFLICT_IGNORE);
+    } catch (err) {
+      throw err as Error;
+    }
   }
 
   async closeTrip(tripId: string, endTime: number, endRoad: string): Promise<void> {
@@ -43,7 +61,11 @@ export class CarPalRepository {
     const predicates = new relationalStore.RdbPredicates('trips');
     predicates.equalTo('trip_id', tripId);
     const bucket: relationalStore.ValuesBucket = { 'end_time': endTime, 'end_road': endRoad };
-    await store.update(bucket, predicates);
+    try {
+      await store.update(bucket, predicates);
+    } catch (err) {
+      throw err as Error;
+    }
   }
 
   /**
@@ -53,8 +75,10 @@ export class CarPalRepository {
   async upsertEncounter(encounter: EncounterRecord, vehicleType: VehicleCategory): Promise<VehicleProfile> {
     const store = this.requireStore();
     let profile: VehicleProfile | null = null;
-    store.beginTransaction();
+    let txStarted = false;
     try {
+      store.beginTransaction();
+      txStarted = true;
       // 兜底确保所属行程存在（外键约束），已存在则忽略
       const tripStub: relationalStore.ValuesBucket = {
         'trip_id': encounter.tripId,
@@ -110,7 +134,9 @@ export class CarPalRepository {
       }
       store.commit();
     } catch (err) {
-      store.rollBack();
+      if (txStarted) {
+        this.safeRollback(store);
+      }
       throw err as Error;
     }
     return profile as VehicleProfile;
@@ -121,9 +147,10 @@ export class CarPalRepository {
     const profile = await this.queryProfile(store, plateNo);
     const predicates = new relationalStore.RdbPredicates('encounters');
     predicates.equalTo('plate_no', plateNo).orderByDesc('first_seen_at');
-    const rs = await store.query(predicates);
     const list: EncounterRecord[] = [];
+    let rs: relationalStore.ResultSet | undefined = undefined;
     try {
+      rs = await store.query(predicates);
       while (rs.goToNextRow()) {
         list.push({
           id: rs.getLong(rs.getColumnIndex('id')),
@@ -139,8 +166,10 @@ export class CarPalRepository {
           snapshotPath: rs.getString(rs.getColumnIndex('snapshot_path'))
         });
       }
+    } catch (err) {
+      throw err as Error;
     } finally {
-      rs.close();
+      this.safeCloseResultSet(rs);
     }
     return { profile: profile, encounters: list };
   }
@@ -154,16 +183,19 @@ export class CarPalRepository {
     const store = this.requireStore();
     const predicates = new relationalStore.RdbPredicates('vehicles');
     predicates.in('plate_no', plateNos);
-    const rs = await store.query(predicates, ['plate_no', 'encounter_count']);
+    let rs: relationalStore.ResultSet | undefined = undefined;
     try {
+      rs = await store.query(predicates, ['plate_no', 'encounter_count']);
       while (rs.goToNextRow()) {
         result.set(
           rs.getString(rs.getColumnIndex('plate_no')),
           rs.getLong(rs.getColumnIndex('encounter_count'))
         );
       }
+    } catch (err) {
+      throw err as Error;
     } finally {
-      rs.close();
+      this.safeCloseResultSet(rs);
     }
     return result;
   }
@@ -173,20 +205,28 @@ export class CarPalRepository {
     const predicates = new relationalStore.RdbPredicates('vehicles');
     predicates.equalTo('plate_no', plateNo);
     const bucket: relationalStore.ValuesBucket = { 'is_favorite': isFavorite ? 1 : 0, 'note': note };
-    await store.update(bucket, predicates);
+    try {
+      await store.update(bucket, predicates);
+    } catch (err) {
+      throw err as Error;
+    }
   }
 
   /** 一键清空全部历史（同一事务内清空三表；缩略图目录清理由调用方负责） */
   async clearAllHistory(): Promise<void> {
     const store = this.requireStore();
-    store.beginTransaction();
+    let txStarted = false;
     try {
+      store.beginTransaction();
+      txStarted = true;
       await store.executeSql('DELETE FROM encounters');
       await store.executeSql('DELETE FROM vehicles');
       await store.executeSql('DELETE FROM trips');
       store.commit();
     } catch (err) {
-      store.rollBack();
+      if (txStarted) {
+        this.safeRollback(store);
+      }
       throw err as Error;
     }
   }
@@ -199,19 +239,23 @@ export class CarPalRepository {
   }
 
   private async countRows(store: relationalStore.RdbStore, predicates: relationalStore.RdbPredicates): Promise<number> {
-    const rs = await store.query(predicates, ['id']);
+    let rs: relationalStore.ResultSet | undefined = undefined;
     try {
+      rs = await store.query(predicates, ['id']);
       return rs.rowCount;
+    } catch (err) {
+      throw err as Error;
     } finally {
-      rs.close();
+      this.safeCloseResultSet(rs);
     }
   }
 
   private async queryProfile(store: relationalStore.RdbStore, plateNo: string): Promise<VehicleProfile | null> {
     const predicates = new relationalStore.RdbPredicates('vehicles');
     predicates.equalTo('plate_no', plateNo);
-    const rs = await store.query(predicates);
+    let rs: relationalStore.ResultSet | undefined = undefined;
     try {
+      rs = await store.query(predicates);
       if (!rs.goToFirstRow()) {
         return null;
       }
@@ -226,8 +270,29 @@ export class CarPalRepository {
         isFavorite: rs.getLong(rs.getColumnIndex('is_favorite')) === 1,
         note: rs.getString(rs.getColumnIndex('note'))
       };
+    } catch (err) {
+      throw err as Error;
     } finally {
+      this.safeCloseResultSet(rs);
+    }
+  }
+
+  private safeCloseResultSet(rs: relationalStore.ResultSet | undefined): void {
+    if (!rs) {
+      return;
+    }
+    try {
       rs.close();
+    } catch (_ignore) {
+      // 忽略关闭异常，避免掩盖原始异常
+    }
+  }
+
+  private safeRollback(store: relationalStore.RdbStore): void {
+    try {
+      store.rollBack();
+    } catch (_ignore) {
+      // 忽略回滚异常，避免掩盖原始异常
     }
   }
 }
