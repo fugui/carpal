@@ -56,6 +56,9 @@
 - `getCurrentSnapshot(): LocationSnapshot`（含 `latitude`、`longitude`、`speedKmh`、`roadName`）
 - `stopTracking(): void`
 
+> M2 实现：`services/LocationService.ets`（`geoLocationManager` 订阅，`enableReverseGeocode` 默认 `false`，因系统逆地理编码可能联网，符合离线红线需用户显式开启）；纯逻辑 `utils/LocationPolicy.ets`（降频、距离、节流）。
+> 缩略图：`services/SnapshotStore.ets` + `utils/SnapshotUtils.ets`（裁剪 clamp、整数步长降采样、淘汰计划）。
+
 ### 1.6 `IThermalGuard`（温控保护）
 - `startMonitoring(onPolicyChange: (state: ThermalPolicyState) => void): void`
 - `getCurrentPolicy(): ThermalPolicyState`

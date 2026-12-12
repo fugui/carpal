@@ -174,6 +174,14 @@ struct Index {
       }
       .width('100%')
 
+      if (this.detailEncounters.length > 0 && this.detailEncounters[0].snapshotPath.length > 0) {
+        Image(`file://${this.detailEncounters[0].snapshotPath}`)
+          .width('100%')
+          .height(140)
+          .objectFit(ImageFit.Contain)
+          .borderRadius(8)
+      }
+
       Text(`历史同行 ${this.detailProfile ? this.detailProfile.encounterCount : 0} 次 · ` +
         `${this.detailProfile && this.detailProfile.brandModel.length > 0 ? this.detailProfile.brandModel : '未知车型'}`)
         .fontSize(13)
@@ -616,6 +624,18 @@ struct Index {
           Text(this.currentRoad)
             .fontSize(12)
             .fontColor($r('app.color.hud_text_secondary'))
+          Button('清历史')
+            .fontSize(11)
+            .height(26)
+            .margin({ left: 8 })
+            .backgroundColor($r('app.color.hud_surface'))
+            .fontColor($r('app.color.hud_text_secondary'))
+            .onClick(async () => {
+              if (this.pipeline) {
+                await this.pipeline.clearAllHistory();
+              }
+              this.encounters = [];
+            })
           if (this.encounters.length > 0) {
             Button('清空')
               .fontSize(11)

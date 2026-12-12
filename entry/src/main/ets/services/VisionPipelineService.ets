@@ -5,12 +5,17 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   DetectionResult,
   EncounterRecord,
+  LocationSnapshot,
+  BoundingBox,
   VehicleCategory,
   VideoMetadataInfo,
   VideoPlaybackMode,
   VideoSourceType
 } from '../models/CarPalTypes';
 import { CarPalRepository, VehicleHistory } from '../data/CarPalRepository';
+import { SnapshotStore } from './SnapshotStore';
+import { LocationService } from './LocationService';
+import { computeSamplingIntervalMs } from '../utils/LocationPolicy';
 import { CompanionTracker } from '../utils/CompanionTracker';
 import { VehicleTracker } from '../utils/VehicleTracker';
 import { selectTopKCandidates } from '../utils/VisionGeometry';
@@ -27,6 +32,8 @@ const MAX_OCR_VEHICLES_PER_FRAME = 2;
 const MAX_OCR_CALLS_PER_FRAME = 2;
 /** 同一同行会话的 RDB 更新节流间隔 */
 const PERSIST_MIN_INTERVAL_MS = 2000;
+/** 实时相机基础抽帧间隔 */
+const CAMERA_BASE_SAMPLING_MS = 500;
 
 export type PipelineResultListener = (result: PipelineFrameResult) => void;
 export type PreviewPixelMapListener = (preview: image.PixelMap) => void;
@@ -48,6 +55,11 @@ export class VisionPipelineService {
   private ocrInitError: string = '';
 
   private companionTracker: CompanionTracker = new CompanionTracker();
+  private locationService: LocationService = new LocationService(false);
+  private appliedCameraIntervalMs: number = CAMERA_BASE_SAMPLING_MS;
+  private snapshotStore: SnapshotStore;
+  private hasStartedTrip: boolean = false;
+  private closedTripId: string = '';
   private repository: CarPalRepository = new CarPalRepository();
   private persistChain: Promise<void> = Promise.resolve();
   private lastPersistAt: Map<number, number> = new Map<number, number>();
@@ -59,6 +71,7 @@ export class VisionPipelineService {
 
   constructor(context: common.UIAbilityContext) {
     this.context = context;
+    this.snapshotStore = new SnapshotStore(context);
     this.cameraService = new CameraService(context);
     this.videoSource = new VideoFileFrameSource();
     this.detector = new VehicleDetector(context, false);
@@ -115,6 +128,11 @@ export class VisionPipelineService {
       hilog.warn(DOMAIN, TAG, '%{public}s', this.modelStatusMessage);
     }
 
+    // 启动时异步淘汰过期缩略图（避免阻塞初始化链路）
+    this.persistChain = this.persistChain.then(async () => {
+      this.snapshotStore.evictOldSnapshots(Date.now());
+    });
+
     // 2. 初始化 CoreVisionKit OCR
     try {
       await this.ocrEngine.init();
@@ -136,7 +154,18 @@ export class VisionPipelineService {
     await this.stopActiveSource();
     this.tracker.reset();
     this.activeSourceType = 'LIVE_CAMERA';
+    this.hasStartedTrip = true;
     this.activeTripId = `cam_${Date.now()}`;
+    this.appliedCameraIntervalMs = CAMERA_BASE_SAMPLING_MS;
+    this.cameraService.setSamplingInterval(CAMERA_BASE_SAMPLING_MS);
+    this.locationService.startTracking((snapshot: LocationSnapshot) => {
+      // 车速驱动动态抽帧：红灯/堵车降频，起步后恢复
+      const target = computeSamplingIntervalMs(snapshot.speedKmh, CAMERA_BASE_SAMPLING_MS);
+      if (target !== this.appliedCameraIntervalMs) {
+        this.appliedCameraIntervalMs = target;
+        this.cameraService.setSamplingInterval(target);
+      }
+    });
     await this.cameraService.start(async (pixelMap: image.PixelMap, timestamp: number) => {
       await this.processFrame(pixelMap, timestamp, 'LIVE_CAMERA');
     });
@@ -153,6 +182,7 @@ export class VisionPipelineService {
     await this.stopActiveSource();
     this.tracker.reset();
     this.activeSourceType = 'VIDEO_FILE';
+    this.hasStartedTrip = true;
     const baseEpoch = Date.now();
     this.activeTripId = `vid_${baseEpoch}`;
     this.videoSource.setSamplingInterval(mode === 'FAST_SCAN' ? 250 : 400);
@@ -185,6 +215,8 @@ export class VisionPipelineService {
   }
 
   async stopActiveSource(): Promise<void> {
+    this.locationService.stopTracking();
+    this.closeActiveTrip();
     await this.cameraService.stop();
     await this.videoSource.stop();
     this.tracker.reset();
@@ -332,7 +364,7 @@ export class VisionPipelineService {
       }
     }
 
-    this.updateEncounterRecords(detections, timestamp, sourceType);
+    this.updateEncounterRecords(detections, timestamp, sourceType, bgraPixels, frameW, frameH);
     const latencyMs = Date.now() - startMs;
     frameStatusMessage = `${frameStatusMessage} | 读${readMs}+预${prevMs}+检${detMs}+OCR${ocrMs}ms`;
 
@@ -402,9 +434,16 @@ export class VisionPipelineService {
   private updateEncounterRecords(
     detections: DetectionResult[],
     timestamp: number,
-    sourceType: VideoSourceType
+    sourceType: VideoSourceType,
+    bgraPixels: Uint8Array | null,
+    frameW: number,
+    frameH: number
   ): void {
-    const roadLabel = sourceType === 'VIDEO_FILE' ? '录像回放' : '实时相机识别';
+    const fallbackLabel = sourceType === 'VIDEO_FILE' ? '录像回放' : '实时相机识别';
+    const loc = sourceType === 'LIVE_CAMERA' && this.locationService.hasFix()
+      ? this.locationService.getCurrentSnapshot()
+      : undefined;
+    const roadLabel = loc && loc.roadName.length > 0 ? loc.roadName : fallbackLabel;
     for (let i = 0; i < detections.length; i++) {
       const det = detections[i];
       if (!det.plateInfo) {
@@ -415,14 +454,39 @@ export class VisionPipelineService {
         det.brandModel,
         timestamp,
         this.activeTripId,
-        roadLabel
+        roadLabel,
+        loc ? loc.latitude : 0,
+        loc ? loc.longitude : 0
       );
+      if (observation.isNewSession && bgraPixels) {
+        this.captureSnapshot(observation.record, det.boundingBox, bgraPixels, frameW, frameH);
+      }
       const lastAt = this.lastPersistAt.get(observation.record.id) ?? -PERSIST_MIN_INTERVAL_MS;
       if (observation.isNewSession || timestamp - lastAt >= PERSIST_MIN_INTERVAL_MS) {
         this.lastPersistAt.set(observation.record.id, timestamp);
         this.persistEncounter(observation.record, det.category);
       }
     }
+  }
+
+  /** 结束当前行程：写入结束时间（异步串行，失败仅记日志） */
+  private closeActiveTrip(): void {
+    const tripId = this.activeTripId;
+    if (!this.hasStartedTrip || this.closedTripId === tripId) {
+      return;
+    }
+    this.closedTripId = tripId;
+    const endTime = Date.now();
+    this.persistChain = this.persistChain.then(async () => {
+      try {
+        if (!this.repository.isReady()) {
+          await this.repository.init(this.context);
+        }
+        await this.repository.closeTrip(tripId, endTime, '');
+      } catch (err) {
+        hilog.warn(DOMAIN, TAG, '关闭行程失败: %{public}s', (err as Error).message);
+      }
+    });
   }
 
   /** 查询车辆历史档案与同行明细（先等待在途落库完成，保证读到最新数据） */
@@ -440,6 +504,42 @@ export class VisionPipelineService {
       await this.repository.init(this.context);
     }
     await this.repository.updateVehicleNote(plateNo, isFavorite, note);
+  }
+
+  /** 新同行会话抓拍 1 张低清缩略图（同步裁剪小图，异步编码落盘后回填路径并再次落库） */
+  private captureSnapshot(
+    record: EncounterRecord,
+    box: BoundingBox,
+    bgraPixels: Uint8Array,
+    frameW: number,
+    frameH: number
+  ): void {
+    const cropped = this.snapshotStore.crop(bgraPixels, frameW, frameH, box);
+    if (!cropped) {
+      return;
+    }
+    const sessionId = record.id;
+    const tripId = record.tripId;
+    const plateNo = record.plateNo;
+    const firstSeenAt = record.firstSeenAt;
+    this.persistChain = this.persistChain.then(async () => {
+      const path = await this.snapshotStore.save(cropped, tripId, plateNo, firstSeenAt);
+      if (path.length > 0) {
+        this.companionTracker.setSnapshotPath(sessionId, path);
+        this.lastPersistAt.set(sessionId, -PERSIST_MIN_INTERVAL_MS);
+      }
+    });
+  }
+
+  /** 一键清空全部本地历史（RDB 三表 + 缩略图目录），并重置当前会话列表 */
+  async clearAllHistory(): Promise<void> {
+    await this.persistChain;
+    this.clearSessionEncounters();
+    this.snapshotStore.clearAll();
+    if (!this.repository.isReady()) {
+      await this.repository.init(this.context);
+    }
+    await this.repository.clearAllHistory();
   }
 
   /** 串行异步落库（离线 RDB），失败仅记日志，不阻塞识别主流程 */

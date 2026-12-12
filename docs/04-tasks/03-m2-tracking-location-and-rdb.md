@@ -10,10 +10,10 @@
 - [x] **T2.1 多帧投票与编辑距离纠错 (`CompanionTracker`)**（已完成纯逻辑与单测，待真机/DevEco 单测验证）
   - 先编写 Hypium 单测：覆盖 `IoU >= 0.35` 跨帧关联、5 帧字符级投票、编辑距离 `<= 1` 误识合并、4 分钟瞬断缓冲。
   - 实现 `ICompanionTracker` 状态机，区分本次行程同行时长与跨行程历史次数。
-- [ ] **T2.2 定位与车速联动服务 (`LocationService`)**
+- [x] **T2.2 定位与车速联动服务 (`LocationService`)**（已实现：`LocationService` + `LocationPolicy` 纯逻辑单测；车速<3km/h 抽帧降至 4000ms；逆地理编码默认关闭（依赖系统服务，可能联网），待真机验证）
   - 集成 `@kit.LocationKit` 获取经纬度与瞬时车速。
   - 当车速 `< 3 km/h` 时自动将采样间隔从 `1200ms` 调整为 `4000ms`；按移动距离 `> 200m` 或 `>= 45s` 节流触发逆地理编码获取道路名称。
-- [ ] **T2.3 本地 RDB 仓储 (`CarPalRepository`)**（部分完成：已实现建表、幂等 upsert、历史查询、一键清空，并接入流水线落库；缩略图与淘汰待做，待真机验证）
+- [x] **T2.3 本地 RDB 仓储 (`CarPalRepository`)**（已实现建表、幂等 upsert、历史查询、一键清空、结束行程 closeTrip、480px/JPEG70 缩略图抓拍、30天/500张淘汰；待真机验证）
   - 基于 `@kit.ArkData`（`relationalStore`）创建 `trips`、`vehicles`、`encounters` 三表与索引（遵循 `docs/02-design/03-database-schema.md`）。
   - 实现同行会话持久化、抓拍局部低清缩略图（`480px` / JPEG `70%`）以及 30 天/500 张自动淘汰。
 - [ ] **T2.4 同行记录表格与历史详情弹窗**（部分完成：点击列表项弹出半模态详情，含历史次数、星标、备注、同行明细；列表行内历史次数与当前道路待 T2.2）

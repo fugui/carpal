@@ -40,7 +40,9 @@ export class CompanionTracker {
     brandModel: string | undefined,
     timestamp: number,
     tripId: string,
-    roadName: string
+    roadName: string,
+    latitude: number = 0,
+    longitude: number = 0
   ): CompanionObservation {
     let record = this.current.get(plateNo);
     if (!record) {
@@ -74,8 +76,8 @@ export class CompanionTracker {
       lastSeenAt: timestamp,
       durationSec: 0,
       roadName: roadName,
-      latitude: 0,
-      longitude: 0,
+      latitude: latitude,
+      longitude: longitude,
       snapshotPath: ''
     };
     this.nextId += 1;
@@ -83,6 +85,16 @@ export class CompanionTracker {
     this.current.set(plateNo, created);
     this.sessionCounts.set(plateNo, (this.sessionCounts.get(plateNo) ?? 0) + 1);
     return { record: created, isNewSession: true };
+  }
+
+  /** 回填会话缩略图路径（会话不存在则忽略） */
+  setSnapshotPath(id: number, path: string): void {
+    for (let i = 0; i < this.sessions.length; i++) {
+      if (this.sessions[i].id === id) {
+        this.sessions[i].snapshotPath = path;
+        return;
+      }
+    }
   }
 
   getSessionCount(plateNo: string): number {

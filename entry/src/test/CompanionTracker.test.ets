@@ -67,6 +67,24 @@ export default function companionTrackerTest() {
       expect(t.getSessionCount('粤BAAAAA')).assertEqual(0);
     });
 
+    it('companion_records_location_on_new_session_only', 0, () => {
+      const t = new CompanionTracker();
+      const a = t.observe('粤BAAAAA', undefined, 1000, 'trip1', '深南大道', 22.5, 114.0);
+      expect(a.record.roadName).assertEqual('深南大道');
+      expect(a.record.latitude).assertEqual(22.5);
+      const b = t.observe('粤BAAAAA', undefined, 2000, 'trip1', '北环大道', 22.6, 114.1);
+      expect(b.record.roadName).assertEqual('深南大道');
+      expect(b.record.longitude).assertEqual(114.0);
+    });
+
+    it('companion_set_snapshot_path_updates_matching_session', 0, () => {
+      const t = new CompanionTracker();
+      const a = t.observe('粤BAAAAA', undefined, 1000, 'trip1', 'r');
+      t.setSnapshotPath(a.record.id, '/x/a.jpg');
+      t.setSnapshotPath(999, '/x/none.jpg');
+      expect(t.getSnapshot()[0].snapshotPath).assertEqual('/x/a.jpg');
+    });
+
     it('companion_ignores_out_of_order_timestamp', 0, () => {
       const t = new CompanionTracker();
       t.observe('粤BAAAAA', undefined, 10000, 'trip1', 'r');
