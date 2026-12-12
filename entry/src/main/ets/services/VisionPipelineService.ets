@@ -13,6 +13,7 @@ import {
   VideoSourceType
 } from '../models/CarPalTypes';
 import { CarPalRepository, VehicleHistory } from '../data/CarPalRepository';
+import { SettingsStore } from '../data/SettingsStore';
 import { SnapshotStore } from './SnapshotStore';
 import { LocationService } from './LocationService';
 import { computeSamplingIntervalMs } from '../utils/LocationPolicy';
@@ -58,6 +59,7 @@ export class VisionPipelineService {
   private locationService: LocationService = new LocationService(false);
   private appliedCameraIntervalMs: number = CAMERA_BASE_SAMPLING_MS;
   private snapshotStore: SnapshotStore;
+  private settingsStore: SettingsStore = new SettingsStore();
   private hasStartedTrip: boolean = false;
   private closedTripId: string = '';
   private repository: CarPalRepository = new CarPalRepository();
@@ -126,6 +128,14 @@ export class VisionPipelineService {
       const err = error as Error;
       this.modelStatusMessage = `未加载 ${DEFAULT_MODEL_PATH}，当前仅预览 (${err.message})`;
       hilog.warn(DOMAIN, TAG, '%{public}s', this.modelStatusMessage);
+    }
+
+    // 读取隐私设置（是否保存缩略图）
+    try {
+      await this.settingsStore.init(this.context);
+      this.snapshotStore.setEnabled(await this.settingsStore.getSnapshotEnabled());
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, '读取设置失败: %{public}s', (err as Error).message);
     }
 
     // 启动时异步淘汰过期缩略图（避免阻塞初始化链路）
@@ -487,6 +497,28 @@ export class VisionPipelineService {
         hilog.warn(DOMAIN, TAG, '关闭行程失败: %{public}s', (err as Error).message);
       }
     });
+  }
+
+  isSnapshotEnabled(): boolean {
+    return this.snapshotStore.isEnabled();
+  }
+
+  async setSnapshotEnabled(enabled: boolean): Promise<void> {
+    this.snapshotStore.setEnabled(enabled);
+    try {
+      await this.settingsStore.setSnapshotEnabled(enabled);
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, '保存设置失败: %{public}s', (err as Error).message);
+    }
+  }
+
+  /** 批量查询历史同行次数（先等待在途落库完成） */
+  async getHistoryCounts(plateNos: string[]): Promise<Map<string, number>> {
+    await this.persistChain;
+    if (!this.repository.isReady()) {
+      await this.repository.init(this.context);
+    }
+    return this.repository.getEncounterCounts(plateNos);
   }
 
   /** 查询车辆历史档案与同行明细（先等待在途落库完成，保证读到最新数据） */

@@ -145,6 +145,29 @@ export class CarPalRepository {
     return { profile: profile, encounters: list };
   }
 
+  /** 批量查询车牌的历史同行次数（不存在的车牌不返回） */
+  async getEncounterCounts(plateNos: string[]): Promise<Map<string, number>> {
+    const result = new Map<string, number>();
+    if (plateNos.length === 0) {
+      return result;
+    }
+    const store = this.requireStore();
+    const predicates = new relationalStore.RdbPredicates('vehicles');
+    predicates.in('plate_no', plateNos);
+    const rs = await store.query(predicates, ['plate_no', 'encounter_count']);
+    try {
+      while (rs.goToNextRow()) {
+        result.set(
+          rs.getString(rs.getColumnIndex('plate_no')),
+          rs.getLong(rs.getColumnIndex('encounter_count'))
+        );
+      }
+    } finally {
+      rs.close();
+    }
+    return result;
+  }
+
   async updateVehicleNote(plateNo: string, isFavorite: boolean, note: string): Promise<void> {
     const store = this.requireStore();
     const predicates = new relationalStore.RdbPredicates('vehicles');

@@ -40,6 +40,9 @@ struct Index {
   @State private videoCurrentMs: number = 0;
   @State private videoDurationMs: number = 0;
   @State private encounters: EncounterRecord[] = [];
+  @State private historyCounts: Map<string, number> = new Map<string, number>();
+  @State private snapshotEnabled: boolean = true;
+  private lastCountKey: string = '';
   @State private showDetailSheet: boolean = false;
   @State private detailPlate: string = '';
   @State private detailProfile: VehicleProfile | null = null;
@@ -91,6 +94,7 @@ struct Index {
 
     await service.init();
     this.pipeline = service;
+    this.snapshotEnabled = service.isSnapshotEnabled();
     this.backendLabel = service.getDetectorBackendLabel();
     if (permResult.cameraGranted) {
       this.statusBanner = service.getModelStatusMessage();
@@ -118,9 +122,33 @@ struct Index {
     this.latestFrameHeight = result.frameHeight > 0 ? result.frameHeight : 720;
     this.latencyMs = result.latencyMs;
     this.encounters = result.encounters;
+    this.refreshHistoryCounts(result.encounters);
     this.statusBanner = result.statusMessage;
     this.currentRoad = result.sourceType === 'VIDEO_FILE' ? '录像回放分析' : '后置相机实时识别';
     this.redrawDetectionOverlay();
+  }
+
+  /** 车牌集合变化时刷新历史同行次数，避免每帧查库 */
+  private async refreshHistoryCounts(list: EncounterRecord[]): Promise<void> {
+    if (!this.pipeline) {
+      return;
+    }
+    const plates: string[] = [];
+    for (let i = 0; i < list.length; i++) {
+      if (plates.indexOf(list[i].plateNo) < 0) {
+        plates.push(list[i].plateNo);
+      }
+    }
+    const key = plates.slice().sort().join('|');
+    if (key === this.lastCountKey) {
+      return;
+    }
+    this.lastCountKey = key;
+    try {
+      this.historyCounts = await this.pipeline.getHistoryCounts(plates);
+    } catch (_err) {
+      // 历史次数仅为展示增强，失败时忽略
+    }
   }
 
   private async openVehicleDetail(plateNo: string): Promise<void> {
@@ -630,11 +658,24 @@ struct Index {
             .margin({ left: 8 })
             .backgroundColor($r('app.color.hud_surface'))
             .fontColor($r('app.color.hud_text_secondary'))
-            .onClick(async () => {
-              if (this.pipeline) {
-                await this.pipeline.clearAllHistory();
-              }
-              this.encounters = [];
+            .onClick(() => {
+              this.getUIContext().showAlertDialog({
+                title: '清空全部历史',
+                message: '将删除本机所有同行记录、车辆档案与抓拍缩略图，且不可恢复。',
+                primaryButton: { value: '取消', action: () => {} },
+                secondaryButton: {
+                  value: '清空',
+                  fontColor: Color.Red,
+                  action: async () => {
+                    if (this.pipeline) {
+                      await this.pipeline.clearAllHistory();
+                    }
+                    this.encounters = [];
+                    this.historyCounts = new Map<string, number>();
+                    this.lastCountKey = '';
+                  }
+                }
+              });
             })
           if (this.encounters.length > 0) {
             Button('清空')
@@ -662,6 +703,22 @@ struct Index {
           .width('100%')
           .padding({ left: 16, right: 16, bottom: 8 })
 
+        Row() {
+          Text('仅存车牌不存图')
+            .fontSize(12)
+            .fontColor($r('app.color.hud_text_secondary'))
+          Blank()
+          Toggle({ type: ToggleType.Switch, isOn: !this.snapshotEnabled })
+            .onChange((isOn: boolean) => {
+              this.snapshotEnabled = !isOn;
+              if (this.pipeline) {
+                this.pipeline.setSnapshotEnabled(!isOn);
+              }
+            })
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, bottom: 6 })
+
         if (this.encounters.length === 0) {
           Column() {
             Text('暂无同行车辆记录')
@@ -686,7 +743,7 @@ struct Index {
                       .fontSize(15)
                       .fontWeight(FontWeight.Bold)
                       .fontColor($r('app.color.hud_text_primary'))
-                    Text(`${item.roadName} · ${item.brandModel}`)
+                    Text(`${item.roadName} · ${item.brandModel} · 历史${this.historyCounts.get(item.plateNo) ?? 1}次`)
                       .fontSize(12)
                       .fontColor($r('app.color.hud_text_secondary'))
                       .margin({ top: 2 })
