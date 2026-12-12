@@ -162,7 +162,7 @@ export class VisionPipelineService {
 
   async startCamera(): Promise<void> {
     await this.stopActiveSource();
-    this.tracker.reset();
+    this.clearSessionEncounters();
     this.activeSourceType = 'LIVE_CAMERA';
     this.hasStartedTrip = true;
     this.activeTripId = `cam_${Date.now()}`;
@@ -190,7 +190,7 @@ export class VisionPipelineService {
     mode: VideoPlaybackMode
   ): Promise<VideoMetadataInfo> {
     await this.stopActiveSource();
-    this.tracker.reset();
+    this.clearSessionEncounters();
     this.activeSourceType = 'VIDEO_FILE';
     this.hasStartedTrip = true;
     const baseEpoch = Date.now();

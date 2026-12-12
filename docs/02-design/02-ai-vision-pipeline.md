@@ -94,3 +94,14 @@ flowchart LR
 - **历史次数**：`getSessionCount(plateNo)` 返回本进程内该车牌的会话数，M2 的 T2.3 以其为基础累加 `vehicles.encounter_count`。
 - **新会话事件**：`observe()` 返回 `{ record, isNewSession }`，持久化层据此仅在新会话时执行 `+1`。
 - **车型回填**：非空 `brandModel` 覆盖 `未知车型`。
+
+---
+
+## 相机方向与预览适配（真机问题修复）
+
+- **问题**：相机分析流始终是传感器方向（1920x1080 横向）。手机竖屏使用时，预览被系统转正，但分析帧是“躺着”的，导致检出率骤降、叠框错位；同时 XComponent 铺满非 9:16 区域导致预览被压缩。
+- **修复**：
+  - `CameraOrientation.computeUprightRotationDeg(传感器方向, 显示旋转)` 得到顺时针旋转角，`CameraService` 在送检前对 `PixelMap.rotate()`，之后帧宽高、检测框、OCR 裁剪均在正向坐标系。
+  - `computePreviewFitRect` 按竖屏 9:16 / 横屏 16:9 对 XComponent 等比居中适配（letterbox），叠框层沿用同一等比映射，二者重合。
+  - Ability 设置 `orientation: auto_rotation`，随传感器旋转（车载横置/竖置均可）。
+- 切换数据源（相机/录像）时清空本次会话同行列表，避免两类来源记录混在一起（历史仍保留在 RDB）。

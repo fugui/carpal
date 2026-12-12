@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { camera } from '@kit.CameraKit';
+import { display } from '@kit.ArkUI';
 import { image } from '@kit.ImageKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
@@ -9,6 +10,7 @@ import {
   CarPalErrorCode,
   VideoSourceType
 } from '../models/CarPalTypes';
+import { computeUprightRotationDeg } from '../utils/CameraOrientation';
 import { clampValue } from '../utils/VisionGeometry';
 import { FrameCallback, ICameraService } from './ServiceContracts';
 
@@ -38,6 +40,7 @@ export class CameraService implements ICameraService {
   private videoSession: camera.VideoSession | undefined = undefined;
   private imageReceiver: image.ImageReceiver | undefined = undefined;
 
+  private sensorOrientation: number = 90;
   private frameCallback: FrameCallback | undefined = undefined;
   private isRunning: boolean = false;
   private isFrameProcessing: boolean = false;
@@ -103,6 +106,7 @@ export class CameraService implements ICameraService {
         );
       }
 
+      this.sensorOrientation = selectedDevice.cameraOrientation;
       const capability = manager.getSupportedOutputCapability(
         selectedDevice,
         camera.SceneMode.NORMAL_VIDEO
@@ -330,6 +334,14 @@ export class CameraService implements ICameraService {
             y: 0,
             size: { width: imgSize.width, height: imgSize.height }
           });
+        }
+        // 相机分析帧始终为传感器方向（横向）；按屏幕旋转转为正向，保证检测/OCR/叠框与预览同向
+        const uprightDeg = computeUprightRotationDeg(
+          this.sensorOrientation,
+          display.getDefaultDisplaySync().rotation
+        );
+        if (uprightDeg !== 0) {
+          await pixelMap.rotate(uprightDeg);
         }
       }
     } catch (error) {

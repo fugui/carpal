@@ -9,6 +9,7 @@ import {
   VideoPlaybackMode,
   VideoSourceType
 } from '../models/CarPalTypes';
+import { computePreviewFitRect, FitRect } from '../utils/CameraOrientation';
 import { checkAndRequestPermissions } from '../services/PermissionHelper';
 import { PipelineFrameResult } from '../services/ServiceContracts';
 import { VideoFileFrameSource } from '../services/VideoFileFrameSource';
@@ -57,6 +58,8 @@ struct Index {
 
   private pipeline: VisionPipelineService | undefined = undefined;
   private surfaceId: string = '';
+  @State private previewAreaW: number = 0;
+  @State private previewAreaH: number = 0;
   private canvasWidth: number = 0;
   private canvasHeight: number = 0;
   private latestDetections: DetectionResult[] = [];
@@ -408,6 +411,17 @@ struct Index {
     return `${minStr}:${secStr}`;
   }
 
+  /** 实时预览按旋转后的分析帧宽高比（竖屏 9:16 / 横屏 16:9）居中等比适配，避免拉伸压缩 */
+  private previewFitRect(): FitRect {
+    const aspect = this.isLandscape ? 16 / 9 : 9 / 16;
+    const rect = computePreviewFitRect(this.previewAreaW, this.previewAreaH, aspect);
+    // 容器尺寸未就绪时退回铺满，保证 XComponent 能创建 Surface
+    if (rect.width <= 0 || rect.height <= 0) {
+      return { x: 0, y: 0, width: 1, height: 1 };
+    }
+    return rect;
+  }
+
   private redrawDetectionOverlay(): void {
     if (this.canvasWidth <= 0 || this.canvasHeight <= 0) {
       return;
@@ -467,8 +481,9 @@ struct Index {
             type: XComponentType.SURFACE,
             controller: this.xComponentController
           })
-            .width('100%')
-            .height('100%')
+            .width(this.previewFitRect().width)
+            .height(this.previewFitRect().height)
+            .position({ x: this.previewFitRect().x, y: this.previewFitRect().y })
             .onLoad(async () => {
               this.surfaceId = this.xComponentController.getXComponentSurfaceId();
               if (this.pipeline && this.cameraGranted) {
@@ -640,6 +655,10 @@ struct Index {
       .width(this.isLandscape ? '50%' : '100%')
       .height(this.isLandscape ? '100%' : '45%')
       .backgroundColor($r('app.color.hud_surface'))
+      .onAreaChange((_oldArea: Area, newArea: Area) => {
+        this.previewAreaW = Number(newArea.width);
+        this.previewAreaH = Number(newArea.height);
+      })
 
       // 下/右侧：模型状态提示、当前道路摘要与同行车辆列表
       Column() {
