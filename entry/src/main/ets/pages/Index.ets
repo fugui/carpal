@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
 import {
+  BoundingBox,
   DetectionResult,
   EncounterRecord,
   VehicleCategory,
@@ -11,7 +12,8 @@ import {
   VideoSourceType
 } from '../models/CarPalTypes';
 import { CameraLifecycle, cameraTarget } from '../utils/CameraLifecycle';
-import { computePreviewFitRect, FitRect } from '../utils/CameraOrientation';
+import { clampBoundingBox } from '../utils/VisionGeometry';
+import { computePreviewFitRect, FitRect, placeLabel } from '../utils/CameraOrientation';
 import { checkAndRequestPermissions } from '../services/PermissionHelper';
 import { PipelineFrameResult } from '../services/ServiceContracts';
 import { VideoFileFrameSource } from '../services/VideoFileFrameSource';
@@ -26,6 +28,9 @@ import { VisionPipelineService } from '../services/VisionPipelineService';
 @Entry
 @Component
 struct Index {
+  @State private debugMode: boolean = false;
+  @State private frameDiagnostic: string = '';
+  @State private cameraAspect: number = 0;
   @State private isLandscape: boolean = false;
   @State private thermalState: ThermalPolicyState = ThermalPolicyState.NORMAL;
   @State private activeSourceType: VideoSourceType = 'LIVE_CAMERA';
@@ -117,6 +122,14 @@ struct Index {
       return;
     }
     this.pipeline = service;
+    service.watchThermal((state: ThermalPolicyState) => {
+      if (!this.disposed) {
+        this.thermalState = state;
+        if (state === ThermalPolicyState.HOT_SUSPENDED) {
+          this.clearOverlay();
+        }
+      }
+    });
     this.snapshotEnabled = service.isSnapshotEnabled();
     this.backendLabel = service.getDetectorBackendLabel();
     if (permResult.cameraGranted) {
@@ -149,11 +162,12 @@ struct Index {
 
   private handlePipelineResult(result: PipelineFrameResult): void {
     if (this.disposed || result.sourceType !== this.activeSourceType ||
+      this.thermalState === ThermalPolicyState.HOT_SUSPENDED ||
       (result.sourceType === 'LIVE_CAMERA' && !this.isRunning)) {
       return;
     }
     this.latestDetections = result.detections;
-    this.detectedCount = result.detections.length;
+    this.detectedCount = result.vehicleCount;
     if (this.pipeline) {
       this.backendLabel = this.pipeline.getDetectorBackendLabel();
     }
@@ -162,7 +176,12 @@ struct Index {
     this.latencyMs = result.latencyMs;
     this.encounters = result.encounters;
     this.refreshHistoryCounts(result.encounters);
-    this.statusBanner = result.statusMessage;
+    if (result.sourceType === 'LIVE_CAMERA') {
+      this.cameraAspect = this.latestFrameWidth / this.latestFrameHeight;
+    }
+    this.frameDiagnostic = result.statusMessage;
+    this.statusBanner = this.pipeline?.isDetectorReady() && !result.statusMessage.includes('异常') &&
+      !result.statusMessage.includes('未就绪') ? '' : result.statusMessage;
     this.currentRoad = result.sourceType === 'VIDEO_FILE' ? '录像回放分析' : '后置相机实时识别';
     this.redrawDetectionOverlay();
   }
@@ -327,9 +346,7 @@ struct Index {
     const target = this.desiredSurface();
     if (!target && !this.disposed && this.activeSourceType === 'LIVE_CAMERA') {
       this.isRunning = false;
-      this.latestDetections = [];
-      this.detectedCount = 0;
-      this.redrawDetectionOverlay();
+      this.clearOverlay();
     }
     this.cameraLife.update(target).catch((err: Error) => {
       if (target && target === this.desiredSurface()) {
@@ -355,14 +372,14 @@ struct Index {
   }
 
   private async toggleLiveCamera(): Promise<void> {
-    const service = this.pipeline;
-    if (!service || this.disposed) {
+    if (!this.pipeline || this.disposed) {
       return;
     }
     if (this.activeSourceType === 'LIVE_CAMERA' && this.isRunning) {
       this.cameraWanted = false;
       this.syncCamera();
-      await this.cameraLife.enqueue(() => service.stopActiveSource());
+      this.currentRoad = '已暂停';
+      this.statusBanner = '';
       return;
     }
     if (!this.cameraGranted) {
@@ -380,6 +397,7 @@ struct Index {
     }
     this.cameraWanted = true;
     this.activeSourceType = 'LIVE_CAMERA';
+    this.clearOverlay();
     this.releaseCurrentPreviewPixelMap();
     this.syncCamera();
   }
@@ -410,9 +428,7 @@ struct Index {
     this.syncCamera();
     this.isRunning = false;
     this.isVideoPaused = false;
-    this.latestDetections = [];
-    this.detectedCount = 0;
-    this.redrawDetectionOverlay();
+    this.clearOverlay();
 
     await this.cameraLife.enqueue(async () => {
       if (this.disposed || this.activeSourceType !== 'VIDEO_FILE') {
@@ -475,13 +491,20 @@ struct Index {
 
   /** 实时预览按旋转后的分析帧宽高比（竖屏 9:16 / 横屏 16:9）居中等比适配，避免拉伸压缩 */
   private previewFitRect(): FitRect {
-    const aspect = this.isLandscape ? 16 / 9 : 9 / 16;
+    const aspect = this.cameraAspect || (this.isLandscape ? 16 / 9 : 9 / 16);
     const rect = computePreviewFitRect(this.previewAreaW, this.previewAreaH, aspect);
     // 容器尺寸未就绪时退回铺满，保证 XComponent 能创建 Surface
     if (rect.width <= 0 || rect.height <= 0) {
       return { x: 0, y: 0, width: 1, height: 1 };
     }
     return rect;
+  }
+
+  private clearOverlay(): void {
+    this.latestDetections = [];
+    this.detectedCount = 0;
+    this.frameDiagnostic = '';
+    this.redrawDetectionOverlay();
   }
 
   private redrawDetectionOverlay(): void {
@@ -493,55 +516,56 @@ struct Index {
     if (this.latestDetections.length === 0) {
       return;
     }
-
-    const scale = Math.min(
-      this.canvasWidth / Math.max(1, this.latestFrameWidth),
-      this.canvasHeight / Math.max(1, this.latestFrameHeight)
-    );
-    const drawW = this.latestFrameWidth * scale;
-    const drawH = this.latestFrameHeight * scale;
-    const offsetX = (this.canvasWidth - drawW) / 2;
-    const offsetY = (this.canvasHeight - drawH) / 2;
-
-    for (let i = 0; i < this.latestDetections.length; i++) {
-      const det = this.latestDetections[i];
-      const left = offsetX + det.boundingBox.left * scale;
-      const top = offsetY + det.boundingBox.top * scale;
-      const width = (det.boundingBox.right - det.boundingBox.left) * scale;
-      const height = (det.boundingBox.bottom - det.boundingBox.top) * scale;
-
-      const isNewEnergy = det.plateInfo?.plateType === PlateType.NEW_ENERGY;
-      const isStandalonePlate = det.category === VehicleCategory.LICENSE_PLATE;
-      const strokeColor = isStandalonePlate
-        ? '#F59E0B'
-        : (isNewEnergy ? '#22C55E' : '#3B82F6');
-
-      ctx.strokeStyle = strokeColor;
-      ctx.lineWidth = isStandalonePlate ? 2 : 3;
-      ctx.strokeRect(left, top, width, height);
-
-      // 联合模型已关联到车牌子框时，以琥珀黄高亮描边车牌精确位置
+    const fit = computePreviewFitRect(this.canvasWidth, this.canvasHeight,
+      this.latestFrameWidth / this.latestFrameHeight);
+    const scale = fit.width / this.latestFrameWidth;
+    const bounds: BoundingBox = {
+      left: fit.x + 2, right: fit.x + fit.width - 2,
+      top: Math.max(fit.y, this.debugMode ? 76 : 42), bottom: Math.min(fit.y + fit.height, this.canvasHeight - 44)
+    };
+    const project = (box: BoundingBox): BoundingBox => {
+      const b = clampBoundingBox(box, this.latestFrameWidth, this.latestFrameHeight);
+      return {
+        left: fit.x + b.left * scale, top: fit.y + b.top * scale,
+        right: fit.x + b.right * scale, bottom: fit.y + b.bottom * scale
+      };
+    };
+    const ordered = this.latestDetections.slice().sort((a: DetectionResult, b: DetectionResult) =>
+      (b.plateInfo ? 1 : 0) - (a.plateInfo ? 1 : 0));
+    const occupied: BoundingBox[] = [];
+    for (const det of ordered) {
+      const rect = project(det.boundingBox);
+      occupied.push(rect);
+      ctx.strokeStyle = det.plateInfo?.plateType === PlateType.NEW_ENERGY ? '#22C55E' :
+        (det.plateInfo ? '#5097FF' : 'rgba(90, 162, 255, 0.65)');
+      ctx.lineWidth = det.plateInfo ? 1.5 : 1;
+      ctx.strokeRect(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
       if (det.plateBox) {
-        const pLeft = offsetX + det.plateBox.left * scale;
-        const pTop = offsetY + det.plateBox.top * scale;
-        const pWidth = (det.plateBox.right - det.plateBox.left) * scale;
-        const pHeight = (det.plateBox.bottom - det.plateBox.top) * scale;
-        ctx.strokeStyle = '#F59E0B';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(pLeft, pTop, pWidth, pHeight);
+        const plate = project(det.plateBox);
+        occupied.push(plate);
+        if (this.debugMode) {
+          ctx.strokeStyle = '#F59E0B';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(plate.left, plate.top, plate.right - plate.left, plate.bottom - plate.top);
+        }
       }
-
-      const fallbackTag = `${det.category} ${Math.round(det.confidence * 100)}%`;
-      const plateText = det.plateInfo?.plateNo ?? fallbackTag;
-      const brandText = det.brandModel ? ` ${det.brandModel}` : '';
-      const label = `${plateText}${brandText}`;
-      const labelY = Math.max(18, top - 4);
-
-      ctx.fillStyle = 'rgba(11, 13, 16, 0.78)';
-      ctx.fillRect(left, labelY - 16, Math.min(220, label.length * 10 + 14), 18);
-      ctx.fillStyle = '#F2F4F8';
-      ctx.font = '12vp sans-serif';
-      ctx.fillText(label, left + 6, labelY - 3);
+    }
+    ctx.font = '12vp sans-serif';
+    for (const det of ordered) {
+      if (!det.plateInfo && !this.debugMode) {
+        continue;
+      }
+      const tag = det.category === VehicleCategory.LICENSE_PLATE ? '车牌' : det.category;
+      const label = det.plateInfo?.plateNo ?? `#${det.trackId} ${tag} ${Math.round(det.confidence * 100)}%`;
+      const slot = placeLabel(project(det.boundingBox), Math.ceil(ctx.measureText(label).width) + 10,
+        bounds, occupied);
+      if (slot) {
+        occupied.push(slot);
+        ctx.fillStyle = 'rgba(11, 13, 16, 0.82)';
+        ctx.fillRect(slot.left, slot.top, slot.right - slot.left, slot.bottom - slot.top);
+        ctx.fillStyle = '#F2F4F8';
+        ctx.fillText(label, slot.left + 5, slot.top + 13);
+      }
     }
   }
 
@@ -604,33 +628,45 @@ struct Index {
 
         // 顶部状态胶囊
         Flex({ wrap: FlexWrap.Wrap }) {
-          Text(`温控: ${this.thermalState}`)
+          Button(this.debugMode ? '日常' : '调试')
             .fontSize(11)
-            .fontColor($r('app.color.hud_text_primary'))
-            .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-            .margin({ right: 6, bottom: 4 })
-            .backgroundColor('#AA0B0D10')
-            .borderRadius(6)
-
-          Text(`耗时: ${this.latencyMs}ms`)
-            .fontSize(11)
-            .fontColor($r('app.color.hud_accent'))
-            .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-            .margin({ right: 6, bottom: 4 })
-            .backgroundColor('#AA0B0D10')
-            .borderRadius(6)
-
-          Text(`引擎: ${this.backendLabel}`)
-            .fontSize(11)
-            .fontColor($r('app.color.hud_text_primary'))
-            .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-            .margin({ right: 6, bottom: 4 })
+            .height(24)
             .backgroundColor('#CC1E3A5F')
-            .borderRadius(6)
+            .margin({ right: 6, bottom: 4 })
             .onClick(() => {
-              this.toggleDetectorBackend();
+              this.debugMode = !this.debugMode;
+              this.redrawDetectionOverlay();
             })
+          if (this.debugMode || this.thermalState !== ThermalPolicyState.NORMAL) {
+            Text(this.thermalState === ThermalPolicyState.NORMAL ? '温控正常' :
+              (this.thermalState === ThermalPolicyState.HOT_SUSPENDED ? '高温暂停识别' : '温热降频'))
+              .fontSize(11)
+              .fontColor($r('app.color.hud_text_primary'))
+              .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+              .margin({ right: 6, bottom: 4 })
+              .backgroundColor('#AA0B0D10')
+              .borderRadius(6)
+          }
+          if (this.debugMode) {
+            Text(`耗时: ${this.latencyMs}ms`)
+              .fontSize(11)
+              .fontColor($r('app.color.hud_accent'))
+              .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+              .margin({ right: 6, bottom: 4 })
+              .backgroundColor('#AA0B0D10')
+              .borderRadius(6)
 
+            Text(`引擎: ${this.backendLabel}`)
+              .fontSize(11)
+              .fontColor($r('app.color.hud_text_primary'))
+              .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+              .margin({ right: 6, bottom: 4 })
+              .backgroundColor('#CC1E3A5F')
+              .borderRadius(6)
+              .onClick(() => {
+                this.toggleDetectorBackend();
+              })
+          }
           Text(`车辆: ${this.detectedCount}`)
             .fontSize(11)
             .fontColor(this.detectedCount > 0 ? '#22C55E' : $r('app.color.hud_text_secondary'))
@@ -727,8 +763,8 @@ struct Index {
         .height('100%')
         .hitTestBehavior(HitTestMode.Transparent)
       }
-      .width(this.isLandscape ? '50%' : '100%')
-      .height(this.isLandscape ? '100%' : '45%')
+      .width(this.isLandscape ? '55%' : '100%')
+      .height(this.isLandscape ? '100%' : '62%')
       .backgroundColor($r('app.color.hud_surface'))
       .onAreaChange((_oldArea: Area, newArea: Area) => {
         this.previewAreaW = Number(newArea.width);
@@ -744,6 +780,8 @@ struct Index {
             .fontColor($r('app.color.hud_text_primary'))
           Blank()
           Text(this.currentRoad)
+            .maxLines(1)
+            .flexShrink(1)
             .fontSize(12)
             .fontColor($r('app.color.hud_text_secondary'))
           Button('清历史')
@@ -790,12 +828,14 @@ struct Index {
         .padding({ left: 16, right: 16, top: 12, bottom: 6 })
 
         // 状态与模型提示条
-        Text(this.statusBanner)
-          .fontSize(11)
-          .maxLines(3)
-          .fontColor($r('app.color.hud_text_secondary'))
-          .width('100%')
-          .padding({ left: 16, right: 16, bottom: 8 })
+        if (this.statusBanner.length > 0 || (this.debugMode && this.frameDiagnostic.length > 0)) {
+          Text(this.statusBanner || this.frameDiagnostic)
+            .fontSize(11)
+            .maxLines(4)
+            .fontColor($r('app.color.hud_text_secondary'))
+            .width('100%')
+            .padding({ left: 16, right: 16, bottom: 8 })
+        }
 
         Row() {
           Text('仅存车牌不存图')
@@ -837,7 +877,7 @@ struct Index {
                       .fontSize(15)
                       .fontWeight(FontWeight.Bold)
                       .fontColor($r('app.color.hud_text_primary'))
-                    Text(`${item.roadName} · ${item.brandModel} · 历史${this.historyCounts.get(item.plateNo) ?? 1}次`)
+                    Text(`${item.roadName} · ${item.brandModel === '未知车型' ? '品牌未识别' : item.brandModel} · 历史${this.historyCounts.get(item.plateNo) ?? 1}次`)
                       .fontSize(12)
                       .fontColor($r('app.color.hud_text_secondary'))
                       .margin({ top: 2 })
@@ -867,8 +907,8 @@ struct Index {
           .padding({ left: 12, right: 12, bottom: 12 })
         }
       }
-      .width(this.isLandscape ? '50%' : '100%')
-      .height(this.isLandscape ? '100%' : '55%')
+      .width(this.isLandscape ? '45%' : '100%')
+      .height(this.isLandscape ? '100%' : '38%')
       .backgroundColor($r('app.color.hud_background'))
       .bindSheet(this.showDetailSheet, this.vehicleDetailSheet(), {
         height: SheetSize.MEDIUM,
@@ -884,7 +924,13 @@ struct Index {
     .onAreaChange((_oldVal: Area, newVal: Area) => {
       const width = Number(newVal.width);
       const height = Number(newVal.height);
-      this.isLandscape = width > height;
+      if (this.isLandscape !== (width > height)) {
+        this.isLandscape = width > height;
+        if (this.activeSourceType === 'LIVE_CAMERA') {
+          this.cameraAspect = 0;
+          this.clearOverlay();
+        }
+      }
     })
   }
 }

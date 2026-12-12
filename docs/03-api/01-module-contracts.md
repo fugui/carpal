@@ -103,4 +103,10 @@
 ## 实时相机生命周期
 
 - `VisionPipelineService.suspendCamera()` 异步停止定位、双流和短期追踪，保留同行记录与行程 ID。
-- `startCamera()` 在尚未结束的相机行程内恢复采集。手动停止、切换帧源或退出仍由 `stopActiveSource()` 结束行程。
+- `startCamera()` 在尚未结束的相机行程内恢复采集。手动暂停沿用暂挂语义，切换帧源或退出由 `stopActiveSource()` 结束行程。
+
+## 路测诊断
+
+- `VehicleTracker.pickOcrTargets` 返回本帧有资格识别的候选目标，独立车牌与车辆分开匹配轨迹。
+- `PipelineFrameResult` 的车辆数仅计过滤后的车辆实体。诊断记录轨迹号、识别区域、尺寸、结果和耗时，不输出原始 OCR 文本。
+- `VisionPipelineService` 统一监听系统热档位，回调通知页面并调整相机抽帧与识别预算。

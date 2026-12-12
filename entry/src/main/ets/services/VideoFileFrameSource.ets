@@ -40,6 +40,7 @@ export class VideoFileFrameSource implements IVideoFileFrameSource {
   private samplingIntervalMs: number = 1000;
 
   private isRunning: boolean = false;
+  private thermalPaused: boolean = false;
   private isPaused: boolean = false;
   private pendingStepFrames: number = 0;
   private loopToken: number = 0;
@@ -185,6 +186,10 @@ export class VideoFileFrameSource implements IVideoFileFrameSource {
     }
   }
 
+  setThermalPaused(paused: boolean): void {
+    this.thermalPaused = paused;
+  }
+
   pause(): void {
     this.isPaused = true;
   }
@@ -251,7 +256,7 @@ export class VideoFileFrameSource implements IVideoFileFrameSource {
   private async runFrameLoop(activeToken: number, onFrame: FrameCallback): Promise<void> {
     const duration = this.metadata.durationMs;
     while (this.isRunning && this.loopToken === activeToken && this.imageGenerator) {
-      if (this.isPaused && this.pendingStepFrames <= 0) {
+      if (this.thermalPaused || (this.isPaused && this.pendingStepFrames <= 0)) {
         await this.sleep(80);
         continue;
       }

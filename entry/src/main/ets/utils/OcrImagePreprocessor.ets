@@ -65,14 +65,18 @@ const MIN_CORE_VISION_WIDTH = 160;
 const MIN_CORE_VISION_HEIGHT = 120;
 const MAX_CORE_VISION_SIDE = 1280;
 
-function isPlateColorPixel(
+export function isPlateColorPixel(
   r: number,
   g: number,
   b: number,
   colorKind: PlateColorKind
 ): boolean {
   if (colorKind === 'BLUE') {
-    return b >= 60 && (b - r) >= 22 && (b - g) >= 6 && b * 100 >= r * 128;
+    // 暗部降低绝对色差门槛，同时提高蓝红比例要求，避免把灰色车漆当成蓝牌。
+    if (b < 60) {
+      return b >= 36 && b - r >= 16 && b - g >= 6 && b * 100 >= r * 160;
+    }
+    return b - r >= 22 && b - g >= 6 && b * 100 >= r * 128;
   }
   if (colorKind === 'GREEN_EV') {
     return g >= 85 && (g - r) >= 16 && (g - b) >= 10 && r <= 200;
@@ -295,6 +299,11 @@ function evaluateMaskComponents(
     const sizeScore = Math.min(1, areaRatio / 0.12);
 
     const compCenterX = grid.startX + ((minGx + maxGx + 1) * 0.5) * grid.stepX;
+    // 车尾侧边小块琥珀色转向灯很容易被当成黄色车牌。
+    const relativeX = (compCenterX - grid.startX) / grid.searchW;
+    if (colorKind === 'YELLOW' && compW < grid.searchW * 0.17 && (relativeX < 0.15 || relativeX > 0.85)) {
+      continue;
+    }
     const searchCenterX = grid.startX + grid.searchW * 0.5;
     const centerScore = Math.max(
       0,

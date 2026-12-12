@@ -10,7 +10,7 @@ import {
   CarPalErrorCode,
   VideoSourceType
 } from '../models/CarPalTypes';
-import { computeUprightRotationDeg } from '../utils/CameraOrientation';
+import { resolveCameraRotation } from '../utils/CameraOrientation';
 import { clampValue } from '../utils/VisionGeometry';
 import { FrameCallback, ICameraService } from './ServiceContracts';
 
@@ -23,7 +23,7 @@ const MIN_SAMPLING_INTERVAL_MS = 200;
 /**
  * 实时后置相机双流服务：
  * - PreviewOutput 1 绑定 XComponent 用于 30fps 流畅取景；
- * - PreviewOutput 2 绑定 ImageReceiver 获取 1280×720 NV21 分析流并带单并发背压保护。
+ * - PreviewOutput 2 绑定 ImageReceiver 优先获取 1920×1080 NV21 分析流并带单并发背压保护。
  */
 export class CameraService implements ICameraService {
   readonly sourceType: VideoSourceType = 'LIVE_CAMERA';
@@ -40,9 +40,13 @@ export class CameraService implements ICameraService {
   private videoSession: camera.VideoSession | undefined = undefined;
   private imageReceiver: image.ImageReceiver | undefined = undefined;
 
+  private nextRotationCheck: number = 0;
+  private lastRotation: number = -1;
+  private uprightDeg: number = 0;
   private sensorOrientation: number = 90;
   private frameCallback: FrameCallback | undefined = undefined;
   private isRunning: boolean = false;
+  private analysisPaused: boolean = false;
   private isFrameProcessing: boolean = false;
   private pendingFrames: Set<Promise<void>> = new Set<Promise<void>>();
   private lastProcessedTimeMs: number = 0;
@@ -57,6 +61,10 @@ export class CameraService implements ICameraService {
 
   async selectCameraDevice(connectionType?: CameraConnectionPreference): Promise<void> {
     this.connectionPreference = connectionType ?? 'BUILT_IN';
+  }
+
+  setAnalysisPaused(paused: boolean): void {
+    this.analysisPaused = paused;
   }
 
   setSamplingInterval(intervalMs: number): void {
@@ -147,6 +155,10 @@ export class CameraService implements ICameraService {
       session.addOutput(uiPreview);
       session.addOutput(analysisPreview);
       await session.commitConfig();
+      this.uprightDeg = resolveCameraRotation(this.sensorOrientation, 0);
+      this.lastRotation = -1;
+      this.nextRotationCheck = 0;
+      this.syncRotation();
       await session.start();
 
       this.isRunning = true;
@@ -293,6 +305,46 @@ export class CameraService implements ICameraService {
     return bestProfile;
   }
 
+  getFrameRotation(): number {
+    return this.uprightDeg;
+  }
+
+  /** 只设置显示 Surface。分析流读取传感器原始缓冲，同角度只旋转一次。 */
+  private syncRotation(): void {
+    const preview = this.uiPreviewOutput;
+    if (!preview) {
+      return;
+    }
+    let rotation: number;
+    try {
+      rotation = display.getDefaultDisplaySync().rotation;
+    } catch (_err) {
+      return;
+    }
+    if (rotation === this.lastRotation) {
+      return;
+    }
+    let output: number | undefined = undefined;
+    try {
+      output = preview.getPreviewRotation(rotation * 90);
+    } catch (_err) {
+      // 设备未返回预览角时按后摄安装方向计算。
+    }
+    const angle = resolveCameraRotation(this.sensorOrientation, rotation, output);
+    if (this.uprightDeg !== angle) {
+      this.lastProcessedTimeMs = 0;
+      this.uprightDeg = angle;
+    }
+    try {
+      preview.setPreviewRotation(this.uprightDeg as camera.ImageRotation);
+      this.lastRotation = rotation;
+      hilog.info(DOMAIN, TAG, '屏幕方向 %{public}d，预览及分析旋转 %{public}d', rotation, this.uprightDeg);
+    } catch (error) {
+      this.nextRotationCheck = Date.now() + 1000;
+      hilog.warn(DOMAIN, TAG, '设置预览旋转失败: %{public}s', (error as Error).message);
+    }
+  }
+
   private registerImageArrival(receiver: image.ImageReceiver): void {
     receiver.on('imageArrival', () => {
       if (receiver !== this.imageReceiver) {
@@ -320,8 +372,14 @@ export class CameraService implements ICameraService {
     }
 
     const now = Date.now();
+    // 低速采样可能间隔数秒，预览转向不应等到下一次识别。
+    if (this.isRunning && now >= this.nextRotationCheck) {
+      this.nextRotationCheck = now + 120;
+      this.syncRotation();
+    }
     const shouldDrop =
       !this.isRunning ||
+      this.analysisPaused ||
       !this.frameCallback ||
       this.isFrameProcessing ||
       now - this.lastProcessedTimeMs < this.samplingIntervalMs;
@@ -336,6 +394,7 @@ export class CameraService implements ICameraService {
       hilog.info(DOMAIN, TAG, '收到相机首帧');
     }
     this.lastProcessedTimeMs = now;
+    const frameRotation = this.uprightDeg;
     let pixelMap: image.PixelMap | undefined = undefined;
 
     try {
@@ -358,24 +417,23 @@ export class CameraService implements ICameraService {
             size: { width: imgSize.width, height: imgSize.height }
           });
         }
-        // 相机分析帧始终为传感器方向（横向）；按屏幕旋转转为正向，保证检测/OCR/叠框与预览同向
-        const uprightDeg = computeUprightRotationDeg(
-          this.sensorOrientation,
-          display.getDefaultDisplaySync().rotation
-        );
-        if (uprightDeg !== 0) {
-          await pixelMap.rotate(uprightDeg);
+        if (frameRotation !== 0) {
+          await pixelMap.rotate(frameRotation);
         }
       }
     } catch (error) {
       const err = error as BusinessError;
+      if (pixelMap) {
+        await this.safeReleasePixelMap(pixelMap);
+        pixelMap = undefined;
+      }
       hilog.warn(DOMAIN, TAG, '转换相机帧失败 code=%{public}d msg=%{public}s', err.code, err.message);
     } finally {
       // 必须立即释放底层 Image 归还 Surface 缓冲区，避免堵塞相机预览流
       await this.safeReleaseImage(img);
     }
 
-    if (pixelMap && this.frameCallback && this.isRunning) {
+    if (pixelMap && this.frameCallback && this.isRunning && frameRotation === this.uprightDeg) {
       try {
         await this.frameCallback(pixelMap, now);
       } catch (error) {

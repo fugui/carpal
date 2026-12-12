@@ -1,9 +1,10 @@
 import { common } from '@kit.AbilityKit';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, thermal } from '@kit.BasicServicesKit';
 import { image } from '@kit.ImageKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   DetectionResult,
+  ThermalPolicyState,
   EncounterRecord,
   LocationSnapshot,
   BoundingBox,
@@ -19,9 +20,9 @@ import { LocationService } from './LocationService';
 import { computeSamplingIntervalMs } from '../utils/LocationPolicy';
 import { CompanionTracker } from '../utils/CompanionTracker';
 import { VehicleTracker } from '../utils/VehicleTracker';
-import { selectTopKCandidates } from '../utils/VisionGeometry';
+import { countVehicles, ocrLimit, thermalStateFor } from '../utils/RoadVision';
 import { CameraService } from './CameraService';
-import { OcrEngine, VehicleOcrRunResult } from './OcrEngine';
+import { OcrEngine } from './OcrEngine';
 import { PipelineFrameResult, VideoProgressCallback } from './ServiceContracts';
 import { VehicleDetector } from './VehicleDetector';
 import { VideoFileFrameSource } from './VideoFileFrameSource';
@@ -30,8 +31,6 @@ const DOMAIN = 0x0001;
 const TAG = 'CarPalVisionPipeline';
 const JOINT_MODEL_PATH = 'models/vehicle_plate.ms';
 const DEFAULT_MODEL_PATH = 'models/yolov8n.ms';
-const MAX_OCR_VEHICLES_PER_FRAME = 2;
-const MAX_OCR_CALLS_PER_FRAME = 2;
 /** 同一同行会话的 RDB 更新节流间隔 */
 const PERSIST_MIN_INTERVAL_MS = 2000;
 /** 实时相机基础抽帧间隔 */
@@ -58,6 +57,10 @@ export class VisionPipelineService {
 
   private companionTracker: CompanionTracker = new CompanionTracker();
   private locationService: LocationService = new LocationService(false);
+  private thermalState: ThermalPolicyState = ThermalPolicyState.NORMAL;
+  private thermalSubscribed: boolean = false;
+  private speedIntervalMs: number = CAMERA_BASE_SAMPLING_MS;
+  private previousRotation: number = -1;
   private appliedCameraIntervalMs: number = CAMERA_BASE_SAMPLING_MS;
   private snapshotStore: SnapshotStore;
   private settingsStore: SettingsStore = new SettingsStore();
@@ -161,6 +164,32 @@ export class VisionPipelineService {
     }
   }
 
+  watchThermal(listener: (state: ThermalPolicyState) => void): void {
+    if (!canIUse('SystemCapability.PowerManager.ThermalManager') || this.thermalSubscribed) {
+      return;
+    }
+    const update = (level: thermal.ThermalLevel): void => {
+      this.thermalState = thermalStateFor(level);
+      this.videoSource.setThermalPaused(this.thermalState === ThermalPolicyState.HOT_SUSPENDED);
+      this.applyCameraInterval();
+      listener(this.thermalState);
+    };
+    try {
+      thermal.registerThermalLevelCallback(update);
+      this.thermalSubscribed = true;
+      update(thermal.getLevel());
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, '温控监测异常: %{public}s', (error as Error).message);
+    }
+  }
+
+  private applyCameraInterval(): void {
+    const minInterval = this.thermalState === ThermalPolicyState.NORMAL ? CAMERA_BASE_SAMPLING_MS : 1500;
+    this.appliedCameraIntervalMs = Math.max(minInterval, this.speedIntervalMs);
+    this.cameraService.setSamplingInterval(this.appliedCameraIntervalMs);
+    this.cameraService.setAnalysisPaused(this.thermalState === ThermalPolicyState.HOT_SUSPENDED);
+  }
+
   async bindCameraPreview(surfaceId: string): Promise<void> {
     await this.cameraService.bindPreviewSurface(surfaceId);
   }
@@ -173,17 +202,17 @@ export class VisionPipelineService {
       this.activeTripId = `cam_${Date.now()}`;
       this.hasStartedTrip = true;
     }
-    this.appliedCameraIntervalMs = CAMERA_BASE_SAMPLING_MS;
-    this.cameraService.setSamplingInterval(CAMERA_BASE_SAMPLING_MS);
+    this.speedIntervalMs = CAMERA_BASE_SAMPLING_MS;
+    this.applyCameraInterval();
     await this.cameraService.start(async (pixelMap: image.PixelMap, timestamp: number) => {
       await this.processFrame(pixelMap, timestamp, 'LIVE_CAMERA');
     });
     this.locationService.startTracking((snapshot: LocationSnapshot) => {
       // 车速驱动动态抽帧：红灯/堵车降频，起步后恢复
       const target = computeSamplingIntervalMs(snapshot.speedKmh, CAMERA_BASE_SAMPLING_MS);
-      if (target !== this.appliedCameraIntervalMs) {
-        this.appliedCameraIntervalMs = target;
-        this.cameraService.setSamplingInterval(target);
+      if (target !== this.speedIntervalMs) {
+        this.speedIntervalMs = target;
+        this.applyCameraInterval();
       }
     });
   }
@@ -250,6 +279,14 @@ export class VisionPipelineService {
   }
 
   async release(): Promise<void> {
+    if (this.thermalSubscribed) {
+      this.thermalSubscribed = false;
+      try {
+        thermal.unregisterThermalLevelCallback();
+      } catch (_err) {
+        hilog.warn(DOMAIN, TAG, '取消温控订阅失败');
+      }
+    }
     await this.stopActiveSource();
     await this.detector.release();
     await this.ocrEngine.release();
@@ -260,6 +297,12 @@ export class VisionPipelineService {
     timestamp: number,
     sourceType: VideoSourceType
   ): Promise<void> {
+    const live = sourceType === 'LIVE_CAMERA';
+    const rotation = live ? this.cameraService.getFrameRotation() : -1;
+    if (rotation !== this.previousRotation) {
+      this.tracker.reset();
+      this.previousRotation = rotation;
+    }
     const startMs = Date.now();
     const imgInfo = await pixelMap.getImageInfo();
     const frameW = imgInfo.size.width;
@@ -301,120 +344,46 @@ export class VisionPipelineService {
 
     let ocrMs = 0;
     if (detections.length > 0) {
-      this.tracker.updateDetections(detections, timestamp);
-
+      this.tracker.updateDetections(detections, timestamp, live ? this.appliedCameraIntervalMs : 0);
       if (!this.ocrAvailable) {
-        frameStatusMessage = `${frameStatusMessage} | OCR未就绪(${this.ocrInitError})`;
-      } else if (bgraPixels) {
+        frameStatusMessage += ` | OCR未就绪(${this.ocrInitError})`;
+      } else {
         const ocrStartMs = Date.now();
-        const prioritizedCandidates = this.pickOcrTargets(detections, frameW, frameH, timestamp);
-        let firstMatchedPlate = '';
-        let firstSourceTag = '';
-        let firstRawOcrSnippet = '';
-        let lastCropInfo = '';
-        let remainingCalls = MAX_OCR_CALLS_PER_FRAME;
-
-        for (let i = 0; i < prioritizedCandidates.length && remainingCalls > 0; i++) {
-          const target = prioritizedCandidates[i];
-          const boxWidth = target.boundingBox.right - target.boundingBox.left;
-          const allowTailFallback = boxWidth >= frameW * 0.16 && remainingCalls >= 2;
-          const ocrOutcome: VehicleOcrRunResult = await this.ocrEngine.recognizeVehicleFromBgra(
-            pixelMap,
-            bgraPixels,
-            frameW,
-            frameH,
-            target.boundingBox,
-            allowTailFallback,
-            remainingCalls,
-            target.plateBox
-          );
-          remainingCalls = Math.max(0, remainingCalls - ocrOutcome.ocrCallsUsed);
-          if (ocrOutcome.cropDesc) {
-            lastCropInfo = ocrOutcome.cropDesc;
+        const targets = this.tracker.pickOcrTargets(detections, frameW, frameH, timestamp);
+        const notes: string[] = [];
+        for (let i = 0; i < targets.length; i++) {
+          const begin = Date.now();
+          if (i >= ocrLimit(this.thermalState, live, begin - ocrStartMs) ||
+            (live && rotation !== this.cameraService.getFrameRotation())) {
+            break;
           }
-          target.rawOcrTexts = ocrOutcome.rawLines;
-
-          const votedPlate = this.tracker.recordOcrResult(
-            target.trackId,
-            timestamp,
-            ocrOutcome.meta.plateInfo,
-            ocrOutcome.meta.brandModel
-          );
-          if (votedPlate) {
-            target.plateInfo = votedPlate;
-          } else if (ocrOutcome.meta.plateInfo) {
-            target.plateInfo = ocrOutcome.meta.plateInfo;
-          }
-          if (ocrOutcome.meta.brandModel) {
-            target.brandModel = ocrOutcome.meta.brandModel;
-          }
-
-          if (!firstMatchedPlate && target.plateInfo) {
-            firstMatchedPlate = target.plateInfo.plateNo;
-            firstSourceTag = ocrOutcome.sourceTag || '追踪';
-          } else if (!firstRawOcrSnippet && ocrOutcome.rawLines.length > 0) {
-            firstRawOcrSnippet = ocrOutcome.rawLines.join(' ').slice(0, 24);
-          }
+          const target = targets[i];
+          const id = target.trackId;
+          const outcome = await this.ocrEngine.recognizeTarget(pixelMap, frameW, frameH, target, this.tracker.misses(id));
+          target.rawOcrTexts = outcome.rawLines;
+          this.tracker.recordOcrResult(id, timestamp, outcome.meta.plateInfo, outcome.meta.brandModel);
+          const status = outcome.meta.plateInfo ? '命中' : (this.ocrEngine.getLastError() ? '错误' :
+            (outcome.rawLines.length > 0 ? '未匹配' : '空'));
+          notes.push(`#${id}${outcome.sourceTag}${outcome.cropDesc} ${status} ${Date.now() - begin}ms`);
         }
-
-        // 若联合模型额外检出画面边缘高置信孤立车牌（无父车辆框），利用剩余 OCR 配额直出识别
-        for (let i = 0; i < detections.length && remainingCalls > 0; i++) {
-          const det = detections[i];
-          if (det.category !== VehicleCategory.LICENSE_PLATE || det.confidence < 0.4) {
-            continue;
-          }
-          const plateOutcome = await this.ocrEngine.recognizeStandalonePlateFromBgra(
-            bgraPixels,
-            frameW,
-            frameH,
-            det.boundingBox
-          );
-          remainingCalls = Math.max(0, remainingCalls - plateOutcome.ocrCallsUsed);
-          det.rawOcrTexts = plateOutcome.rawLines;
-          if (plateOutcome.meta.plateInfo) {
-            det.plateInfo = plateOutcome.meta.plateInfo;
-            if (!firstMatchedPlate) {
-              firstMatchedPlate = det.plateInfo.plateNo;
-              firstSourceTag = plateOutcome.sourceTag || '联合车牌';
-            }
-          }
-        }
-        ocrMs = Date.now() - ocrStartMs;
-
-        // 将跨帧已确认的车牌/车型回填到当前帧全部被跟踪车辆
         this.tracker.applyTrackInfo(detections);
-
-        if (!firstMatchedPlate) {
-          for (let i = 0; i < detections.length; i++) {
-            const trackedPlate = detections[i].plateInfo;
-            if (trackedPlate) {
-              firstMatchedPlate = trackedPlate.plateNo;
-              firstSourceTag = '追踪';
-              break;
-            }
-          }
-        }
-
-        const ocrErr = prioritizedCandidates.length > 0 ? this.ocrEngine.getLastError() : '';
-        if (firstMatchedPlate) {
-          const tagSuffix = firstSourceTag ? `[${firstSourceTag}]` : '';
-          frameStatusMessage = `${frameStatusMessage} | 车牌${tagSuffix}:${firstMatchedPlate}`;
-        } else if (firstRawOcrSnippet) {
-          frameStatusMessage = `${frameStatusMessage} | OCR:[${firstRawOcrSnippet}]`;
-        } else if (ocrErr) {
-          frameStatusMessage = `${frameStatusMessage} | OCR错:${ocrErr}`;
-        } else if (lastCropInfo) {
-          frameStatusMessage = `${frameStatusMessage} | OCR:空(${lastCropInfo})`;
+        ocrMs = Date.now() - ocrStartMs;
+        if (notes.length > 0) {
+          frameStatusMessage += ` | ${notes.join(' ')}`;
         }
       }
     }
 
+    if (live && rotation !== this.cameraService.getFrameRotation()) {
+      return;
+    }
     this.updateEncounterRecords(detections, timestamp, sourceType, bgraPixels, frameW, frameH);
     const latencyMs = Date.now() - startMs;
     frameStatusMessage = `${frameStatusMessage} | 读${readMs}+预${prevMs}+检${detMs}+OCR${ocrMs}ms`;
 
     if (this.resultListener) {
       this.resultListener({
+        vehicleCount: countVehicles(detections),
         detections: detections,
         frameWidth: frameW,
         frameHeight: frameH,
@@ -425,70 +394,6 @@ export class VisionPipelineService {
         statusMessage: frameStatusMessage
       });
     }
-  }
-
-  private pickOcrTargets(
-    detections: DetectionResult[],
-    frameW: number,
-    frameH: number,
-    timestamp: number
-  ): DetectionResult[] {
-    const minOcrW = Math.max(72, Math.round(frameW * 0.07));
-    const minOcrH = Math.max(44, Math.round(frameH * 0.068));
-    const readableVehicles = selectTopKCandidates(
-      detections,
-      frameW,
-      frameH,
-      10,
-      minOcrW,
-      minOcrH
-    );
-
-    const unconfirmedWithPlate: DetectionResult[] = [];
-    const unconfirmedNoPlate: DetectionResult[] = [];
-    const singleHitWithPlate: DetectionResult[] = [];
-    const singleHitNoPlate: DetectionResult[] = [];
-    const reverify: DetectionResult[] = [];
-
-    for (let i = 0; i < readableVehicles.length; i++) {
-      const det = readableVehicles[i];
-      if (!this.tracker.shouldRunOcr(det.trackId, timestamp)) {
-        continue;
-      }
-      const hits = this.tracker.getPlateHitCount(det.trackId);
-      const hasPlateBox = det.plateBox !== undefined;
-      if (hits === 0) {
-        if (hasPlateBox) {
-          unconfirmedWithPlate.push(det);
-        } else {
-          unconfirmedNoPlate.push(det);
-        }
-      } else if (hits === 1) {
-        if (hasPlateBox) {
-          singleHitWithPlate.push(det);
-        } else {
-          singleHitNoPlate.push(det);
-        }
-      } else {
-        reverify.push(det);
-      }
-    }
-
-    const ordered: DetectionResult[] = [];
-    const groups: DetectionResult[][] = [
-      unconfirmedWithPlate,
-      unconfirmedNoPlate,
-      singleHitWithPlate,
-      singleHitNoPlate,
-      reverify
-    ];
-    for (let g = 0; g < groups.length && ordered.length < MAX_OCR_VEHICLES_PER_FRAME; g++) {
-      const group = groups[g];
-      for (let i = 0; i < group.length && ordered.length < MAX_OCR_VEHICLES_PER_FRAME; i++) {
-        ordered.push(group[i]);
-      }
-    }
-    return ordered;
   }
 
   private updateEncounterRecords(

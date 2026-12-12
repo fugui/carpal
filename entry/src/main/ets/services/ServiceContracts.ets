@@ -62,6 +62,7 @@ export interface IOcrEngine {
 
 /** 单帧视觉流水线输出快照 */
 export interface PipelineFrameResult {
+  vehicleCount: number;
   detections: DetectionResult[];
   frameWidth: number;
   frameHeight: number;

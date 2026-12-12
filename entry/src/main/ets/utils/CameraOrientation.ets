@@ -1,3 +1,6 @@
+import { BoundingBox } from '../models/CarPalTypes';
+import { clampValue, computeIoU } from './VisionGeometry';
+
 export interface FitRect {
   x: number;
   y: number;
@@ -40,4 +43,31 @@ export function computePreviewFitRect(containerW: number, containerH: number, as
     w = h * aspect;
   }
   return { x: (containerW - w) / 2, y: (containerH - h) / 2, width: w, height: h };
+}
+
+/** CameraKit 返回的是角度，display.rotation 是四分之一圈的序号。 */
+export function resolveCameraRotation(sensor: number, rotation: number, output?: number): number {
+  if (output === 0 || output === 90 || output === 180 || output === 270) {
+    return output;
+  }
+  return computeUprightRotationDeg(sensor, rotation);
+}
+
+/** 从车顶向上逐行尝试，再试车底。空间不足时舍弃标签。 */
+export function placeLabel(box: BoundingBox, width: number, bounds: BoundingBox,
+  occupied: BoundingBox[]): BoundingBox | null {
+  if (!(width > 0 && width <= bounds.right - bounds.left)) {
+    return null;
+  }
+  const x = clampValue(box.left, bounds.left, bounds.right - width);
+  for (const y of [box.top - 20, box.top - 40, box.top - 60, box.bottom + 2, box.bottom + 22]) {
+    if (y < bounds.top || y + 18 > bounds.bottom) {
+      continue;
+    }
+    const label: BoundingBox = { left: x, right: x + width, top: y, bottom: y + 18 };
+    if (!occupied.some((rect: BoundingBox) => computeIoU(rect, label) > 0)) {
+      return label;
+    }
+  }
+  return null;
 }

@@ -1,11 +1,12 @@
 import { BoundingBox, DetectionResult, LicensePlateInfo, VehicleCategory } from '../models/CarPalTypes';
 import { levenshteinDistance } from './LicensePlateParser';
-import { computeIoU, isVehicleEntityCategory } from './VisionGeometry';
+import { computeIoU, isVehicleEntityCategory, selectTopKCandidates } from './VisionGeometry';
 
 interface TrackEntry {
   trackId: number;
   category: VehicleCategory;
   boundingBox: BoundingBox;
+  firstSeenAt: number;
   lastSeenAt: number;
   lastOcrAt: number;
   consecutiveMisses: number;
@@ -22,6 +23,7 @@ const DEFAULT_REVERIFY_INTERVAL_MS = 2500;
 const MISS_BACKOFF_SHORT_MS = 500;
 const MISS_BACKOFF_LONG_MS = 1000;
 const CONFIRMED_VOTE_THRESHOLD = 2;
+const MAX_OCR_WAIT_MS = 5000;
 
 /**
  * 跨帧车辆 IoU 跟踪与车牌投票器：
@@ -54,8 +56,8 @@ export class VehicleTracker {
   /**
    * 将当前帧检测结果与历史活跃轨迹进行贪心 IoU 匹配，更新轨迹位置与 trackId。
    */
-  updateDetections(detections: DetectionResult[], timestamp: number): void {
-    this.pruneStaleTracks(timestamp);
+  updateDetections(detections: DetectionResult[], timestamp: number, intervalMs: number = 0): void {
+    this.pruneStaleTracks(timestamp, Math.max(this.maxStaleMs, intervalMs + 750));
 
     const activeTracks: TrackEntry[] = [];
     this.tracks.forEach((entry: TrackEntry) => {
@@ -66,7 +68,7 @@ export class VehicleTracker {
 
     for (let i = 0; i < detections.length; i++) {
       const det = detections[i];
-      if (!isVehicleEntityCategory(det.category)) {
+      if (!isVehicleEntityCategory(det.category) && det.category !== VehicleCategory.LICENSE_PLATE) {
         continue;
       }
 
@@ -78,7 +80,7 @@ export class VehicleTracker {
         if (usedTrackIds.has(candidate.trackId)) {
           continue;
         }
-        if (!isVehicleEntityCategory(candidate.category)) {
+        if ((candidate.category === VehicleCategory.LICENSE_PLATE) !== (det.category === VehicleCategory.LICENSE_PLATE)) {
           continue;
         }
         const iou = computeIoU(det.boundingBox, candidate.boundingBox);
@@ -102,7 +104,8 @@ export class VehicleTracker {
           category: det.category,
           boundingBox: det.boundingBox,
           lastSeenAt: timestamp,
-          lastOcrAt: 0,
+          firstSeenAt: timestamp,
+          lastOcrAt: -1,
           consecutiveMisses: 0,
           plateVotes: new Map<string, number>(),
           plateCandidates: new Map<string, LicensePlateInfo>(),
@@ -155,14 +158,41 @@ export class VehicleTracker {
     return true;
   }
 
-  hasConfirmedPlate(trackId: number): boolean {
-    const entry = this.tracks.get(trackId);
-    return entry ? entry.confirmedPlate !== undefined : false;
+  misses(trackId: number): number {
+    return this.tracks.get(trackId)?.consecutiveMisses ?? 0;
   }
 
-  getPlateHitCount(trackId: number): number {
-    const entry = this.tracks.get(trackId);
-    return entry ? entry.confirmedVoteCount : 0;
+  /** 同档按近景、居中度排序。未尝试目标优先，等待过久的目标提升到首位。 */
+  pickOcrTargets(detections: DetectionResult[], w: number, h: number, now: number): DetectionResult[] {
+    const eligible = detections.filter((d: DetectionResult) => this.shouldRunOcr(d.trackId, now));
+    const ranked = selectTopKCandidates(eligible, w, h, eligible.length);
+    const targets = ranked.filter((d: DetectionResult) => {
+      const b = d.boundingBox;
+      return d.plateBox !== undefined || (b.right - b.left >= Math.max(72, w * 0.07) &&
+        b.bottom - b.top >= Math.max(44, h * 0.068));
+    });
+    for (const d of eligible) {
+      if (d.category === VehicleCategory.LICENSE_PLATE && d.confidence >= 0.4 &&
+        d.boundingBox.right - d.boundingBox.left >= 16 && d.boundingBox.bottom - d.boundingBox.top >= 8) {
+        targets.push(d);
+      }
+    }
+    return targets.sort((a: DetectionResult, b: DetectionResult) => this.priority(b, now) - this.priority(a, now));
+  }
+
+  private priority(d: DetectionResult, now: number): number {
+    const track = this.tracks.get(d.trackId);
+    if (!track) {
+      return 0;
+    }
+    const fresh = track.lastOcrAt < 0;
+    const wait = Math.max(0, now - (fresh ? track.firstSeenAt : track.lastOcrAt));
+    if (wait >= MAX_OCR_WAIT_MS) {
+      return 6 + wait / MAX_OCR_WAIT_MS;
+    }
+    const exact = d.plateBox !== undefined || d.category === VehicleCategory.LICENSE_PLATE;
+    const tier = fresh ? 4 : (track.confirmedVoteCount >= CONFIRMED_VOTE_THRESHOLD ? 0 : 2);
+    return tier + (exact ? 1 : 0) + wait / MAX_OCR_WAIT_MS;
   }
 
   /**
@@ -222,10 +252,10 @@ export class VehicleTracker {
     return entry.confirmedPlate;
   }
 
-  private pruneStaleTracks(timestamp: number): void {
+  private pruneStaleTracks(timestamp: number, expiryMs: number): void {
     const staleIds: number[] = [];
     this.tracks.forEach((entry: TrackEntry, id: number) => {
-      if (timestamp - entry.lastSeenAt > this.maxStaleMs) {
+      if (timestamp - entry.lastSeenAt > expiryMs) {
         staleIds.push(id);
       }
     });

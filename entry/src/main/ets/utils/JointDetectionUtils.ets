@@ -1,4 +1,5 @@
 import { BoundingBox, DetectionResult, ModelClassSchema, VehicleCategory } from '../models/CarPalTypes';
+import { isPlateColorPixel } from './OcrImagePreprocessor';
 import { clampBoundingBox, isVehicleEntityCategory } from './VisionGeometry';
 
 /** 车牌底色快速提示类别 */
@@ -252,11 +253,11 @@ export function detectPlateColorHintInBgra(
       const r = bgraPixels[idx + 2];
       total += 1;
 
-      if (b >= 60 && (b - r) >= 22 && (b - g) >= 6 && b * 100 >= r * 128) {
+      if (isPlateColorPixel(r, g, b, 'BLUE')) {
         blueCount += 1;
-      } else if (g >= 85 && (g - r) >= 16 && (g - b) >= 10 && r <= 200) {
+      } else if (isPlateColorPixel(r, g, b, 'GREEN_EV')) {
         greenCount += 1;
-      } else if (r >= 115 && g >= 95 && (r - b) >= 42 && (g - b) >= 32 && Math.abs(r - g) <= 60) {
+      } else if (isPlateColorPixel(r, g, b, 'YELLOW')) {
         yellowCount += 1;
       }
     }

@@ -1,5 +1,5 @@
 import { describe, it, expect } from '@ohos/hypium';
-import { DetectionResult, PlateType, VehicleCategory } from '../main/ets/models/CarPalTypes';
+import { BoundingBox, DetectionResult, PlateType, VehicleCategory } from '../main/ets/models/CarPalTypes';
 import {
   extractCompactOcrRgba,
   locatePlateRoiInBgra,
@@ -37,6 +37,19 @@ function drawSyntheticPlateOnBgra(
 
 export default function ocrAndTrackerTest(): void {
   describe('OcrAndTrackerTest', () => {
+    it('dark_blue_plate_beats_amber_tail_light_and_ignores_gray_paint', 0, () => {
+      const frame = new Uint8Array(260 * 160 * 4);
+      const area: BoundingBox = { left: 0, top: 0, right: 260, bottom: 160 };
+      drawSyntheticPlateOnBgra(frame, 260, 94, 92, 72, 22, 45, 35, 32, 60, 60, 60);
+      expect(locatePlateRoiInBgra(frame, 260, 160, area)).assertNull();
+      drawSyntheticPlateOnBgra(frame, 260, 14, 8, 22, 14, 32, 160, 230, 40, 40, 40);
+      expect(locatePlateRoiInBgra(frame, 260, 160, area)).assertNull();
+      drawSyntheticPlateOnBgra(frame, 260, 94, 92, 72, 22, 45, 35, 19, 60, 60, 60);
+      const roi = locatePlateRoiInBgra(frame, 260, 160, area);
+      expect(roi?.colorKind).assertEqual('BLUE');
+      expect((roi?.box.left ?? 260) <= 94 && (roi?.box.right ?? 0) >= 166).assertTrue();
+    });
+
     it('locate_plate_roi_detects_blue_green_and_yellow_plates_and_ignores_solid_body', 0, () => {
       const frameW = 320;
       const frameH = 200;

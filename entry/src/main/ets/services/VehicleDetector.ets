@@ -9,6 +9,7 @@ import {
   DetectionResult,
   ModelClassSchema
 } from '../models/CarPalTypes';
+import { countVehicles, filterRoadDetections } from '../utils/RoadVision';
 import { associatePlatesToVehicles } from '../utils/JointDetectionUtils';
 import {
   inferSchemaFromRawHeadShapes,
@@ -268,7 +269,8 @@ export class VehicleDetector implements IVehicleDetector {
 
     this.lastNativeUsed = usedNativePre && runResult.usedNativeDecode;
     const diag = runResult.diagnostics;
-    const maxScorePct = Math.round(diag.maxVehicleScore * 100);
+    const kept = filterRoadDetections(runResult.detections, srcWidth, srcHeight);
+    const removed = runResult.detections.length - kept.length;
     const suffix = diag.isDegenerate ? ` (${diag.reason})` : '';
     const fallbackNote = this.nnrtFallbackReason
       ? ` [回退:${this.nnrtFallbackReason}]`
@@ -277,9 +279,9 @@ export class VehicleDetector implements IVehicleDetector {
     const schemaTag = this.isJointModelActive() ? '|联合' : '';
     this.lastDiagnosticSummary =
       `[${this.backendLabel}${accelTag}${schemaTag}] 帧${srcWidth}x${srcHeight}(fmt=${pixelFormat}) ` +
-      `检出${runResult.detections.length}车 最高${maxScorePct}%${suffix}${fallbackNote}`;
+      `检出${countVehicles(kept)}车 过滤${removed}${suffix}${fallbackNote}`;
 
-    return runResult.detections;
+    return kept;
   }
 
   async release(): Promise<void> {
