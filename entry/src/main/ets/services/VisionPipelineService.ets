@@ -28,6 +28,7 @@ import { VideoFileFrameSource } from './VideoFileFrameSource';
 
 const DOMAIN = 0x0001;
 const TAG = 'CarPalVisionPipeline';
+const JOINT_MODEL_PATH = 'models/vehicle_plate.ms';
 const DEFAULT_MODEL_PATH = 'models/yolov8n.ms';
 const MAX_OCR_VEHICLES_PER_FRAME = 2;
 const MAX_OCR_CALLS_PER_FRAME = 2;
@@ -120,14 +121,19 @@ export class VisionPipelineService {
   }
 
   async init(): Promise<void> {
-    // 1. 初始化车辆检测模型（若 rawfile 尚未放置 .ms 模型，不阻塞预览与录像调试）
+    // 1. 优先加载车辆+车牌联合检测模型（models/vehicle_plate.ms）；若未部署则自动回退基线 yolov8n.ms
     try {
-      await this.detector.init(DEFAULT_MODEL_PATH);
-      this.modelStatusMessage = `检测已就绪 (${this.detector.getBackendLabel()})`;
-    } catch (error) {
-      const err = error as Error;
-      this.modelStatusMessage = `未加载 ${DEFAULT_MODEL_PATH}，当前仅预览 (${err.message})`;
-      hilog.warn(DOMAIN, TAG, '%{public}s', this.modelStatusMessage);
+      await this.detector.init(JOINT_MODEL_PATH);
+      this.modelStatusMessage = `联合检测已就绪 (${this.detector.getBackendLabel()})`;
+    } catch (_jointErr) {
+      try {
+        await this.detector.init(DEFAULT_MODEL_PATH);
+        this.modelStatusMessage = `检测已就绪 (${this.detector.getBackendLabel()})`;
+      } catch (error) {
+        const err = error as Error;
+        this.modelStatusMessage = `未加载 ${DEFAULT_MODEL_PATH}，当前仅预览 (${err.message})`;
+        hilog.warn(DOMAIN, TAG, '%{public}s', this.modelStatusMessage);
+      }
     }
 
     // 读取隐私设置（是否保存缩略图）
@@ -314,7 +320,8 @@ export class VisionPipelineService {
             frameH,
             target.boundingBox,
             allowTailFallback,
-            remainingCalls
+            remainingCalls,
+            target.plateBox
           );
           remainingCalls = Math.max(0, remainingCalls - ocrOutcome.ocrCallsUsed);
           if (ocrOutcome.cropDesc) {
@@ -342,6 +349,29 @@ export class VisionPipelineService {
             firstSourceTag = ocrOutcome.sourceTag || '追踪';
           } else if (!firstRawOcrSnippet && ocrOutcome.rawLines.length > 0) {
             firstRawOcrSnippet = ocrOutcome.rawLines.join(' ').slice(0, 24);
+          }
+        }
+
+        // 若联合模型额外检出画面边缘高置信孤立车牌（无父车辆框），利用剩余 OCR 配额直出识别
+        for (let i = 0; i < detections.length && remainingCalls > 0; i++) {
+          const det = detections[i];
+          if (det.category !== VehicleCategory.LICENSE_PLATE || det.confidence < 0.4) {
+            continue;
+          }
+          const plateOutcome = await this.ocrEngine.recognizeStandalonePlateFromBgra(
+            bgraPixels,
+            frameW,
+            frameH,
+            det.boundingBox
+          );
+          remainingCalls = Math.max(0, remainingCalls - plateOutcome.ocrCallsUsed);
+          det.rawOcrTexts = plateOutcome.rawLines;
+          if (plateOutcome.meta.plateInfo) {
+            det.plateInfo = plateOutcome.meta.plateInfo;
+            if (!firstMatchedPlate) {
+              firstMatchedPlate = det.plateInfo.plateNo;
+              firstSourceTag = plateOutcome.sourceTag || '联合车牌';
+            }
           }
         }
         ocrMs = Date.now() - ocrStartMs;
@@ -409,8 +439,10 @@ export class VisionPipelineService {
       minOcrH
     );
 
-    const unconfirmed: DetectionResult[] = [];
-    const singleHit: DetectionResult[] = [];
+    const unconfirmedWithPlate: DetectionResult[] = [];
+    const unconfirmedNoPlate: DetectionResult[] = [];
+    const singleHitWithPlate: DetectionResult[] = [];
+    const singleHitNoPlate: DetectionResult[] = [];
     const reverify: DetectionResult[] = [];
 
     for (let i = 0; i < readableVehicles.length; i++) {
@@ -419,24 +451,37 @@ export class VisionPipelineService {
         continue;
       }
       const hits = this.tracker.getPlateHitCount(det.trackId);
+      const hasPlateBox = det.plateBox !== undefined;
       if (hits === 0) {
-        unconfirmed.push(det);
+        if (hasPlateBox) {
+          unconfirmedWithPlate.push(det);
+        } else {
+          unconfirmedNoPlate.push(det);
+        }
       } else if (hits === 1) {
-        singleHit.push(det);
+        if (hasPlateBox) {
+          singleHitWithPlate.push(det);
+        } else {
+          singleHitNoPlate.push(det);
+        }
       } else {
         reverify.push(det);
       }
     }
 
     const ordered: DetectionResult[] = [];
-    for (let i = 0; i < unconfirmed.length && ordered.length < MAX_OCR_VEHICLES_PER_FRAME; i++) {
-      ordered.push(unconfirmed[i]);
-    }
-    for (let i = 0; i < singleHit.length && ordered.length < MAX_OCR_VEHICLES_PER_FRAME; i++) {
-      ordered.push(singleHit[i]);
-    }
-    for (let i = 0; i < reverify.length && ordered.length < MAX_OCR_VEHICLES_PER_FRAME; i++) {
-      ordered.push(reverify[i]);
+    const groups: DetectionResult[][] = [
+      unconfirmedWithPlate,
+      unconfirmedNoPlate,
+      singleHitWithPlate,
+      singleHitNoPlate,
+      reverify
+    ];
+    for (let g = 0; g < groups.length && ordered.length < MAX_OCR_VEHICLES_PER_FRAME; g++) {
+      const group = groups[g];
+      for (let i = 0; i < group.length && ordered.length < MAX_OCR_VEHICLES_PER_FRAME; i++) {
+        ordered.push(group[i]);
+      }
     }
     return ordered;
   }

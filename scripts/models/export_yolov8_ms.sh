@@ -20,6 +20,7 @@ WORK_DIR=""
 SKIP_VERIFY="false"
 RAW_HEAD="false"
 OPTIMIZE="general"
+MODEL_SCHEMA="auto"
 
 usage() {
   cat <<'EOF'
@@ -34,6 +35,7 @@ usage() {
   --precision <fp16|fp32>    转换精度，推荐 fp16（默认：fp16）
   --input-format <NCHW|NHWC> 输出 .ms 模型输入张量排布（默认：NCHW）
   --raw-head                 裁剪末尾 DFL/Softmax/Reshape 后处理，导出纯 CNN 6 输出 Raw-Head（推荐 NPU）
+  --model-schema <schema>    类别 Schema：auto|coco80|joint2|joint5|plate1（默认：auto）
   --optimize <mode>          converter_lite 优化模式（默认：general）
   --mslite-version <ver>     MindSpore Lite 工具包版本（默认：2.2.14）
   --output-dir <dir>         产物输出目录（默认：entry/src/main/resources/rawfile/models）
@@ -45,7 +47,7 @@ usage() {
 示例：
   ./scripts/models/export_yolov8_ms.sh
   ./scripts/models/export_yolov8_ms.sh --model yolov8n --imgsz 480 --precision fp32 --input-format NHWC --raw-head
-  ./scripts/models/export_yolov8_ms.sh --model /path/to/custom.pt --output-name vehicle_plate
+  ./scripts/models/export_yolov8_ms.sh --model /path/to/vehicle_plate.pt --output-name vehicle_plate --imgsz 480 --precision fp32 --input-format NHWC --raw-head --model-schema joint2
 EOF
 }
 
@@ -101,6 +103,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --optimize)
       OPTIMIZE="${2:?缺少 --optimize 参数值}"
+      shift 2
+      ;;
+    --model-schema)
+      MODEL_SCHEMA="${2:?缺少 --model-schema 参数值}"
       shift 2
       ;;
     -h|--help)
@@ -270,6 +276,7 @@ VERIFY_ARGS=(
   --work-dir "$WORK_DIR"
   --precision "$PRECISION"
   --input-format "$INPUT_FORMAT"
+  --model-schema "$MODEL_SCHEMA"
   --mslite-version "$MSLITE_VERSION"
 )
 

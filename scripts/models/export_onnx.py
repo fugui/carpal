@@ -203,7 +203,7 @@ def _extract_raw_head_specs(
     sess_probe = ort.InferenceSession(probe_model.SerializeToString(), providers=["CPUExecutionProvider"])
     probe_outs = sess_probe.run(None, feed_input)
 
-    # 寻找空间网格为 imgsz/8, imgsz/16, imgsz/32 且分别满足 reg(C=64) 与 cls(C!=64, C>=2) 的末端 Conv
+    # 寻找空间网格为 imgsz/8, imgsz/16, imgsz/32 且分别满足 reg(C=64) 与 cls(C!=64, C>=1) 的末端 Conv
     expected_grids = {imgsz // 8: 8, imgsz // 16: 16, imgsz // 32: 32}
     reg_by_stride: dict[int, tuple[str, list[int]]] = {}
     cls_by_stride: dict[int, tuple[str, list[int]]] = {}
@@ -220,7 +220,7 @@ def _extract_raw_head_specs(
         out_name = node.output[0]
         if channels == 64 and ("cv2" in node_name_lower or "dfl" in node_name_lower or "reg" in node_name_lower or stride not in reg_by_stride):
             reg_by_stride[stride] = (out_name, shape)
-        elif channels != 64 and channels >= 2 and ("cv3" in node_name_lower or "cls" in node_name_lower or channels in (80, 2)):
+        elif channels != 64 and channels >= 1 and ("cv3" in node_name_lower or "cls" in node_name_lower or channels in (80, 5, 2, 1)):
             cls_by_stride[stride] = (out_name, shape)
 
     if len(reg_by_stride) != 3 or len(cls_by_stride) != 3:

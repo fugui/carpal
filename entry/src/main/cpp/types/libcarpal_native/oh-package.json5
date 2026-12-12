@@ -1,0 +1,6 @@
+{
+  "name": "libcarpal_native.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "CarPal C++ NDK 图像预处理与 YOLO 后处理加速模块"
+}

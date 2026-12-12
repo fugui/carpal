@@ -10,13 +10,14 @@ import {
   OcrVehicleMeta
 } from '../models/CarPalTypes';
 import { matchBrandModel } from '../utils/BrandMatcher';
+import { detectPlateColorHintInBgra, expandPlateBoxForOcr } from '../utils/JointDetectionUtils';
 import { parseLicensePlate } from '../utils/LicensePlateParser';
 import {
   CompactOcrCrop,
-  extractCompactOcrRgba,
   locatePlateRoiInBgra
 } from '../utils/OcrImagePreprocessor';
 import { clampBoundingBox, computeTailCropBox } from '../utils/VisionGeometry';
+import { NativeVisionBridge } from './NativeVisionBridge';
 import { IOcrEngine } from './ServiceContracts';
 
 const DOMAIN = 0x0001;
@@ -131,7 +132,64 @@ export class OcrEngine implements IOcrEngine {
   }
 
   /**
-   * 双阶段车牌识别（JS 仅处理极小 ROI 缓冲，放大与大车尾兜底全部下沉原生 C++ ImageKit）：
+   * 联合模型独立车牌框单次识别（无父车辆框场景，如画面边缘半截车辆）。
+   */
+  async recognizeStandalonePlateFromBgra(
+    bgraPixels: Uint8Array,
+    frameW: number,
+    frameH: number,
+    plateBox: BoundingBox
+  ): Promise<VehicleOcrRunResult> {
+    const expanded = expandPlateBoxForOcr(plateBox, frameW, frameH);
+    if (!expanded) {
+      return {
+        meta: {},
+        rawLines: [],
+        sourceTag: '',
+        cropDesc: '',
+        ocrCallsUsed: 0
+      };
+    }
+
+    const colorHint = detectPlateColorHintInBgra(bgraPixels, frameW, frameH, expanded);
+    const isGreenEvHint = colorHint === 'GREEN_EV';
+    const compactCrop = NativeVisionBridge.extractCompactOcrRgbaFast(
+      bgraPixels,
+      frameW,
+      frameH,
+      expanded,
+      320,
+      10,
+      320,
+      130,
+      MAX_NATIVE_OCR_SIDE_PX,
+      true
+    );
+    if (!compactCrop) {
+      return {
+        meta: {},
+        rawLines: [],
+        sourceTag: '',
+        cropDesc: '',
+        ocrCallsUsed: 0
+      };
+    }
+
+    const cropDesc = `${compactCrop.cropWidth}x${compactCrop.cropHeight}->x${compactCrop.recommendedScale.toFixed(1)}`;
+    const lines = await this.recognizeCompactCrop(compactCrop);
+    const meta = this.extractVehicleMeta(lines, isGreenEvHint);
+    return {
+      meta: meta,
+      rawLines: lines,
+      sourceTag: meta.plateInfo ? '联合车牌' : '',
+      cropDesc: cropDesc,
+      ocrCallsUsed: 1
+    };
+  }
+
+  /**
+   * 三阶段车牌识别（JS 仅处理极小 ROI 缓冲，放大与大车尾兜底全部下沉原生 C++）：
+   * - 阶段 0：若联合检测已提供精确车牌子框，直接裁剪识别并跳过颜色 ROI 扫描，命中即刻返回；
    * - 阶段 A：在车尾区域定位车牌底色 ROI，提取紧凑缓冲后由原生 C++ scale 放大识别，命中即刻返回；
    * - 阶段 B：仅在未命中 ROI 或大框近景允许兜底时，直接调用原生 C++ readPixels + scale 识别车尾区域。
    */
@@ -142,20 +200,10 @@ export class OcrEngine implements IOcrEngine {
     frameH: number,
     vehicleBox: BoundingBox,
     allowTailFallback: boolean = true,
-    maxOcrCalls: number = 2
+    maxOcrCalls: number = 2,
+    detectedPlateBox?: BoundingBox
   ): Promise<VehicleOcrRunResult> {
     if (maxOcrCalls <= 0) {
-      return {
-        meta: {},
-        rawLines: [],
-        sourceTag: '',
-        cropDesc: '',
-        ocrCallsUsed: 0
-      };
-    }
-
-    const tailBox = computeTailCropBox(vehicleBox, frameW, frameH, 0.35, 24);
-    if (!tailBox) {
       return {
         meta: {},
         rawLines: [],
@@ -169,53 +217,112 @@ export class OcrEngine implements IOcrEngine {
     let bestMeta: OcrVehicleMeta = {};
     let sourceTag = '';
     let cropDesc = '';
-    let ranRoiOcr = false;
+    let ranPlateFocusOcr = false;
     let ocrCallsUsed = 0;
+    let isGreenEvHint = false;
 
-    // 阶段 A：车牌颜色 ROI 精裁（JS 仅拷贝极小区域 + LUT 对比度拉伸，缩放走原生 C++ scale）
-    const roiCandidate = locatePlateRoiInBgra(bgraPixels, frameW, frameH, tailBox);
-    const isGreenEvHint = roiCandidate !== null && roiCandidate.colorKind === 'GREEN_EV';
-    if (roiCandidate) {
-      const compactCrop = extractCompactOcrRgba(
-        bgraPixels,
-        frameW,
-        frameH,
-        roiCandidate.box,
-        320,
-        10,
-        320,
-        130,
-        MAX_NATIVE_OCR_SIDE_PX,
-        true
-      );
-      if (compactCrop) {
-        ranRoiOcr = true;
-        ocrCallsUsed += 1;
-        cropDesc = `${compactCrop.cropWidth}x${compactCrop.cropHeight}->x${compactCrop.recommendedScale.toFixed(1)}`;
-        const roiLines = await this.recognizeCompactCrop(compactCrop);
-        for (let i = 0; i < roiLines.length; i++) {
-          mergedLines.push(roiLines[i]);
-        }
-        const roiMeta = this.extractVehicleMeta(roiLines, isGreenEvHint);
-        if (roiMeta.brandModel) {
-          bestMeta.brandModel = roiMeta.brandModel;
-        }
-        if (roiMeta.plateInfo) {
-          bestMeta.plateInfo = roiMeta.plateInfo;
-          sourceTag = 'ROI';
-          return {
-            meta: bestMeta,
-            rawLines: mergedLines,
-            sourceTag: sourceTag,
-            cropDesc: cropDesc,
-            ocrCallsUsed: ocrCallsUsed
-          };
+    // 阶段 0：联合模型精确车牌子框直出路径（跳过耗时颜色 ROI 扫描）
+    if (detectedPlateBox) {
+      const expandedPlate = expandPlateBoxForOcr(detectedPlateBox, frameW, frameH);
+      if (expandedPlate) {
+        isGreenEvHint =
+          detectPlateColorHintInBgra(bgraPixels, frameW, frameH, expandedPlate) === 'GREEN_EV';
+        const compactCrop = NativeVisionBridge.extractCompactOcrRgbaFast(
+          bgraPixels,
+          frameW,
+          frameH,
+          expandedPlate,
+          320,
+          10,
+          320,
+          130,
+          MAX_NATIVE_OCR_SIDE_PX,
+          true
+        );
+        if (compactCrop) {
+          ranPlateFocusOcr = true;
+          ocrCallsUsed += 1;
+          cropDesc = `${compactCrop.cropWidth}x${compactCrop.cropHeight}->x${compactCrop.recommendedScale.toFixed(1)}`;
+          const plateLines = await this.recognizeCompactCrop(compactCrop);
+          for (let i = 0; i < plateLines.length; i++) {
+            mergedLines.push(plateLines[i]);
+          }
+          const plateMeta = this.extractVehicleMeta(plateLines, isGreenEvHint);
+          if (plateMeta.brandModel) {
+            bestMeta.brandModel = plateMeta.brandModel;
+          }
+          if (plateMeta.plateInfo) {
+            bestMeta.plateInfo = plateMeta.plateInfo;
+            sourceTag = '联合车牌';
+            return {
+              meta: bestMeta,
+              rawLines: mergedLines,
+              sourceTag: sourceTag,
+              cropDesc: cropDesc,
+              ocrCallsUsed: ocrCallsUsed
+            };
+          }
         }
       }
     }
 
-    // 若已耗尽本车调用配额，或已执行 ROI OCR 却未识别出车牌且不允许二次兜底，则直接返回
-    if (ocrCallsUsed >= maxOcrCalls || (ranRoiOcr && !allowTailFallback)) {
+    const tailBox = computeTailCropBox(vehicleBox, frameW, frameH, 0.35, 24);
+    if (!tailBox) {
+      return {
+        meta: bestMeta,
+        rawLines: mergedLines,
+        sourceTag: sourceTag,
+        cropDesc: cropDesc,
+        ocrCallsUsed: ocrCallsUsed
+      };
+    }
+
+    // 阶段 A：未经过阶段 0 时，使用车牌颜色 ROI 精裁增强
+    if (!ranPlateFocusOcr && ocrCallsUsed < maxOcrCalls) {
+      const roiCandidate = locatePlateRoiInBgra(bgraPixels, frameW, frameH, tailBox);
+      isGreenEvHint = roiCandidate !== null && roiCandidate.colorKind === 'GREEN_EV';
+      if (roiCandidate) {
+        const compactCrop = NativeVisionBridge.extractCompactOcrRgbaFast(
+          bgraPixels,
+          frameW,
+          frameH,
+          roiCandidate.box,
+          320,
+          10,
+          320,
+          130,
+          MAX_NATIVE_OCR_SIDE_PX,
+          true
+        );
+        if (compactCrop) {
+          ranPlateFocusOcr = true;
+          ocrCallsUsed += 1;
+          cropDesc = `${compactCrop.cropWidth}x${compactCrop.cropHeight}->x${compactCrop.recommendedScale.toFixed(1)}`;
+          const roiLines = await this.recognizeCompactCrop(compactCrop);
+          for (let i = 0; i < roiLines.length; i++) {
+            mergedLines.push(roiLines[i]);
+          }
+          const roiMeta = this.extractVehicleMeta(roiLines, isGreenEvHint);
+          if (roiMeta.brandModel) {
+            bestMeta.brandModel = roiMeta.brandModel;
+          }
+          if (roiMeta.plateInfo) {
+            bestMeta.plateInfo = roiMeta.plateInfo;
+            sourceTag = 'ROI';
+            return {
+              meta: bestMeta,
+              rawLines: mergedLines,
+              sourceTag: sourceTag,
+              cropDesc: cropDesc,
+              ocrCallsUsed: ocrCallsUsed
+            };
+          }
+        }
+      }
+    }
+
+    // 若已耗尽本车调用配额，或已执行精框/ROI OCR 却未识别出车牌且不允许二次兜底，则直接返回
+    if (ocrCallsUsed >= maxOcrCalls || (ranPlateFocusOcr && !allowTailFallback)) {
       return {
         meta: bestMeta,
         rawLines: mergedLines,

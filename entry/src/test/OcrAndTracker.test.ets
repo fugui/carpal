@@ -378,16 +378,5 @@ export default function ocrAndTrackerTest(): void {
       expect(tracker.shouldRunOcr(1, 5000)).assertFalse();
       expect(tracker.shouldRunOcr(1, 5800)).assertTrue();
     });
-      expect(tracker.shouldRunOcr(1, 6400)).assertTrue();
-
-      // 拿到第 2 票确认后，进入 6000ms 长间隔复核
-      tracker.recordOcrResult(1, 6400, {
-        plateNo: '粤BFH3942',
-        plateType: PlateType.NEW_ENERGY,
-        confidence: 0.9
-      });
-      expect(tracker.shouldRunOcr(1, 9000)).assertFalse();
-      expect(tracker.shouldRunOcr(1, 12500)).assertTrue();
-    });
   });
 }

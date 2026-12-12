@@ -5,5 +5,7 @@
   "main": "",
   "author": "fugui",
   "license": "",
-  "dependencies": {}
+  "dependencies": {
+    "libcarpal_native.so": "file:./src/main/cpp/types/libcarpal_native"
+  }
 }

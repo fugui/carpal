@@ -3,6 +3,7 @@ import { image } from '@kit.ImageKit';
 import {
   DetectionResult,
   EncounterRecord,
+  VehicleCategory,
   VehicleProfile,
   PlateType,
   ThermalPolicyState,
@@ -449,11 +450,25 @@ struct Index {
       const height = (det.boundingBox.bottom - det.boundingBox.top) * scale;
 
       const isNewEnergy = det.plateInfo?.plateType === PlateType.NEW_ENERGY;
-      const strokeColor = isNewEnergy ? '#22C55E' : '#3B82F6';
+      const isStandalonePlate = det.category === VehicleCategory.LICENSE_PLATE;
+      const strokeColor = isStandalonePlate
+        ? '#F59E0B'
+        : (isNewEnergy ? '#22C55E' : '#3B82F6');
 
       ctx.strokeStyle = strokeColor;
-      ctx.lineWidth = 3;
+      ctx.lineWidth = isStandalonePlate ? 2 : 3;
       ctx.strokeRect(left, top, width, height);
+
+      // 联合模型已关联到车牌子框时，以琥珀黄高亮描边车牌精确位置
+      if (det.plateBox) {
+        const pLeft = offsetX + det.plateBox.left * scale;
+        const pTop = offsetY + det.plateBox.top * scale;
+        const pWidth = (det.plateBox.right - det.plateBox.left) * scale;
+        const pHeight = (det.plateBox.bottom - det.plateBox.top) * scale;
+        ctx.strokeStyle = '#F59E0B';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(pLeft, pTop, pWidth, pHeight);
+      }
 
       const fallbackTag = `${det.category} ${Math.round(det.confidence * 100)}%`;
       const plateText = det.plateInfo?.plateNo ?? fallbackTag;

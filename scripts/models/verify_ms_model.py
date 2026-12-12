@@ -24,6 +24,45 @@ _COCO_VEHICLE_CLASS_IDS = {
     "bus": 5,
     "truck": 7,
 }
+_SCHEMA_CLASS_NAMES = {
+    "COCO_80": {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"},
+    "JOINT_2": {0: "vehicle", 1: "license_plate"},
+    "JOINT_5": {0: "car", 1: "motorcycle", 2: "bus", 3: "truck", 4: "license_plate"},
+    "PLATE_1": {0: "license_plate"},
+}
+
+
+def _infer_model_schema(onnx_outputs: list[dict[str, Any]], explicit_schema: str) -> str:
+    """根据显式参数或 ONNX 输出形状推断 CarPal ModelClassSchema。"""
+    schema_map = {
+        "coco80": "COCO_80",
+        "joint2": "JOINT_2",
+        "joint5": "JOINT_5",
+        "plate1": "PLATE_1",
+    }
+    if explicit_schema != "auto" and explicit_schema in schema_map:
+        return schema_map[explicit_schema]
+
+    num_classes = 80
+    if len(onnx_outputs) >= 6:
+        for out in onnx_outputs:
+            shape = [int(d) for d in out.get("shape", [])]
+            if len(shape) == 4 and shape[0] == 1 and shape[1] != 64:
+                num_classes = shape[1]
+                break
+    elif len(onnx_outputs) >= 1:
+        shape = [int(d) for d in onnx_outputs[0].get("shape", [])]
+        non_unit = [int(d) for d in shape if int(d) != 1]
+        if len(non_unit) == 2:
+            num_classes = min(non_unit[0], non_unit[1]) - 4
+
+    if num_classes == 1:
+        return "PLATE_1"
+    if num_classes == 2:
+        return "JOINT_2"
+    if num_classes == 5:
+        return "JOINT_5"
+    return "COCO_80"
 
 
 def _sha256_file(path: Path) -> str:
@@ -57,6 +96,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--work-dir", required=True, help="校验临时文件目录")
     parser.add_argument("--precision", choices=["fp16", "fp32"], default="fp16", help="转换精度（默认：fp16）")
     parser.add_argument("--input-format", choices=["NCHW", "NHWC"], default="NCHW", help="输入张量排布（默认：NCHW）")
+    parser.add_argument(
+        "--model-schema",
+        choices=["auto", "coco80", "joint2", "joint5", "plate1"],
+        default="auto",
+        help="模型类别 Schema（默认：auto 自动由输出通道推断）",
+    )
     parser.add_argument("--mslite-version", required=True, help="使用的 MindSpore Lite 版本号")
     parser.add_argument(
         "--min-cosine",
@@ -228,6 +273,7 @@ def main() -> int:
     ms_output_shapes: list[list[int]] = [
         [int(d) for d in item["shape"]] for item in onnx_outputs
     ]
+    model_schema = _infer_model_schema(onnx_outputs, args.model_schema)
 
     final_meta: dict[str, Any] = {
         "modelName": ms_path.stem,
@@ -237,6 +283,8 @@ def main() -> int:
         "opset": meta_in.get("opset"),
         "headMode": meta_in.get("headMode", "decoded_single_head"),
         "rawHeadStrides": meta_in.get("rawHeadStrides", []),
+        "modelSchema": model_schema,
+        "classNames": _SCHEMA_CLASS_NAMES.get(model_schema, {}),
         "fileName": ms_path.name,
         "fileSizeBytes": file_size_bytes,
         "fileSizeMB": round(file_size_bytes / 1024 / 1024, 3),

@@ -7,11 +7,11 @@
 
 ## 任务拆解
 
-- [ ] **T3.1 C++ NDK 图像与后处理加速**
-  - 引入 Native C++ 模块（Node-API），将 YUV→RGB、Letterbox 缩放、YOLO 输出张量解码与 NMS 下沉至 C++ 层。
+- [x] **T3.1 C++ NDK 图像与后处理加速**（已完成核心 C++17 算法与 `libcarpal_native.so` Node-API 绑定、`NativeVisionBridge` 无感回退及宿主机 C++ 单测全通；待 DevEco Studio NDK 真机构建与实测耗时验收）
+  - 引入 Native C++ 模块（Node-API），将 BGRA/NV21→RGB、Letterbox 缩放、YOLO 输出张量解码与 NMS 下沉至 C++ 层。
   - 对比验证端到端单帧耗时下降至 `<= 180ms`，消除 ArkTS GC 抖动。
-- [ ] **T3.2 车辆 + 车牌联合检测模型升级**
-  - 接入包含 `vehicle` 与 `license_plate` 类别的轻量化微调 `.ms` 模型，优先裁剪车牌精确框送入 OCR。
+- [x] **T3.2 车辆 + 车牌联合检测模型升级**（已完成 `COCO_80`/`JOINT_2`/`JOINT_5`/`PLATE_1` 多 Schema 解码、车牌子框关联、`OcrEngine` 阶段 0 精框直出、HUD 琥珀黄子框绘制、联合训练/导出工具链及 Hypium 单测；待联合微调权重部署后真机验收）
+  - 接入包含 `vehicle` 与 `license_plate` 类别的轻量化微调 `.ms` 模型（优先加载 `models/vehicle_plate.ms`，缺失时无缝回退 `models/yolov8n.ms`），优先裁剪车牌精确框送入 OCR。
 - [ ] **T3.3 温控自适应保护 (`ThermalGuard`)**
   - 注册 `@kit.BasicServicesKit` 的 `thermal.registerThermalLevelCallback`。
   - 实现 `NORMAL` / `WARM_THROTTLED` / `HOT_SUSPENDED` 三档策略切换，并在 UI 顶部展示温和的温控状态横幅。

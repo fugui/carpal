@@ -12,6 +12,14 @@ export enum VehicleCategory {
   LICENSE_PLATE = 'license_plate'
 }
 
+/** 检测模型输出类别 Schema（支持通用 COCO 与各类车辆+车牌联合模型） */
+export enum ModelClassSchema {
+  COCO_80 = 'COCO_80',
+  JOINT_2 = 'JOINT_2',
+  JOINT_5 = 'JOINT_5',
+  PLATE_1 = 'PLATE_1'
+}
+
 /** 车牌类型枚举 */
 export enum PlateType {
   STANDARD_BLUE_YELLOW = 'standard',
@@ -93,6 +101,8 @@ export interface DetectionResult {
   category: VehicleCategory;
   confidence: number;
   boundingBox: BoundingBox;
+  plateBox?: BoundingBox;
+  plateConfidence?: number;
   plateInfo?: LicensePlateInfo;
   brandModel?: string;
   rawOcrTexts: string[];

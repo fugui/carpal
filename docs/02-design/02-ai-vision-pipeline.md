@@ -43,16 +43,23 @@ flowchart LR
 - **NNRt 算子验证与兜底**：真机阶段须核验 NNRt 子图切分命中情况；若 `yolo11n`（含 `C2PSA`）在目标设备 NNRt 上出现算子不支持而回退 CPU，优先切换为纯 CNN 的 `yolov8n` `.ms` 模型。
 - **远景过滤阈值**：在后处理中只保留 `car`（2）、`motorcycle`（3）、`bus`（5）、`truck`（7）四类，并剔除车辆宽度 `< 100px` 或车牌高度 `< 16px` 的远景目标，避免无效 OCR 消耗。
 - **M1 阶段（通用轻量模型）**：使用 `yolov8n` / `yolo11n` 轻量 `.ms` 模型识别上述四类车辆。
-- **M3 阶段（联合检测模型）**：微调包含 `vehicle` 与 `license_plate` 两类目标的轻量模型，若车辆框内直接关联到 `license_plate` 子框，则优先精准裁剪车牌区域送入 OCR。
+- **M3 阶段（联合检测模型，T3.2）**：
+  - 优先加载 `rawfile/models/vehicle_plate.ms`；若不存在或加载失败，无缝回退至基线 `rawfile/models/yolov8n.ms`。
+  - 支持自动 Schema 探测（`COCO_80` / `JOINT_2` / `JOINT_5` / `PLATE_1`），按模型类别通道数自动匹配映射表，并兼容 NHWC/NCHW 6 头 Raw-Head 与单头输出。
+  - 通过 `associatePlatesToVehicles` 将检出的 `license_plate` 子框按包含率（`>= 0.5` 或中心落入 5% 容差框且面积 `<= 0.35 * 车框`）、下部加权与水平居中度挂接至父车辆的 `plateBox`；画面边缘半截车身场景保留孤立 `LICENSE_PLATE` 条目直接触发识别。
+- **M3 阶段（C++ NDK 图像与后处理加速，T3.1）**：
+  - 核心热点下沉至 `libcarpal_native.so`（Node-API + C++17），覆盖 BGRA/NV21 Letterbox 预处理与 FP16/FP32 量化、6 头 Raw-Head DFL 与单头单遍诊断解码 + 类别贪心 NMS、以及紧凑 OCR ROI 裁剪与 2%~98% LUT 对比度拉伸。
+  - 推理输入缓冲采用按模型字节数复用的 `reusableInputBuffer`，消除单帧 `Float32Array` 频繁分配与 ArkTS GC 抖动；在 Previewer 或缺少 `.so` 时无缝回退纯 ArkTS 实现。
 
-### 2.3 安全裁剪与 OCR（`@kit.CoreVisionKit` / 双阶段车牌 ROI 精裁增强）
+### 2.3 安全裁剪与 OCR（`@kit.CoreVisionKit` / 联合精框直出 + 车牌 ROI 增强）
 - **防越界裁剪（修复 Android 原型痛点）**：所有检测框在裁剪前必须执行坐标截断：
   - `left = clamp(box.left, 0, imgW - 1)`，其余三边同理；
   - 仅当裁剪宽高均大于最小阈值（如 `>= 24px`）时送入 OCR。
-- **近景优先 Top-K 裁剪**：对过滤后的有效车辆目标按线性尺寸（`0.75`）、画面纵向贴近度（`0.15`）与居中度（`0.10`）综合评分排序，过滤 `< 68×40px` 远景不可读小车，并优先将每帧 OCR 预算分配给尚未确认车牌的近景车辆。
-- **双阶段车尾聚焦 + 车牌颜色 ROI 精裁增强**：
-  - **阶段 A（ROI 精裁）**：在车尾下部（`35% ~ 100%`）通过蓝/绿/黄车牌底色聚类与字符孔洞密度定位车牌 ROI，执行双线性等比放大、安全留白补边（强制输出满足 `>= 160×120` 且长宽比 `<= 7.5:1`，避免 CoreVisionKit `1001400001` 小图报错）、2%~98% 对比度拉伸与轻量锐化，命中合法车牌即刻返回；
-  - **阶段 B（车尾增强兜底）**：若阶段 A 未命中车牌 ROI 或未解析出车牌，则对完整车尾区域执行等比放大 + 对比度增强兜底识别。
+- **近景优先 Top-K 裁剪**：对过滤后的有效车辆目标按线性尺寸（`0.75`）、画面纵向贴近度（`0.15`）与居中度（`0.10`）综合评分排序，过滤 `< 68×40px` 远景不可读小车，并优先将每帧 OCR 预算分配给携带联合 `plateBox` 且尚未确认车牌的近景车辆。
+- **三阶段车尾/车牌聚焦增强**：
+  - **阶段 0（联合模型精确车牌框直出）**：当检测结果携带 `plateBox`（或独立高置信 `LICENSE_PLATE`）时，经 `expandPlateBoxForOcr` 适度留白与 `detectPlateColorHintInBgra` 底色快检后，走 `NativeVisionBridge.extractCompactOcrRgba` 直送 `CoreVisionKit` OCR；命中合法车牌即返回 `sourceTag = '联合车牌'`，完全跳过耗时的全车尾颜色 ROI BFS 与大车尾兜底；
+  - **阶段 A（颜色 ROI 精裁）**：通用模型或阶段 0 未执行时，在车尾下部（`35% ~ 100%`）通过蓝/绿/黄车牌底色聚类与字符孔洞密度定位车牌 ROI，执行整数步长紧凑提取、原生 `ImageKit.scale()` 放大（满足 `>= 160×120` 且长宽比 `<= 6.5:1`，避免 CoreVisionKit `1001400001` 小图报错）与 2%~98% 对比度拉伸，命中合法车牌即刻返回；
+  - **阶段 B（车尾增强兜底）**：若阶段 0/A 未命中车牌且允许兜底，则对车尾区域执行原生裁剪与缩放兜底识别。
 - **M1/M2 → M3 混合双引擎 OCR 分工**：
   - **M1/M2 阶段**：统一使用 `@kit.CoreVisionKit`（`textRecognition`）对增强后的裁剪区域同时提取车牌号与车尾品牌字标，遇 `1001400001` 瞬态错误自动重试一次；
   - **M3 阶段**：依赖 `IOcrEngine` 抽象切换为混合双引擎——独立 `license_plate` 子框直出超轻量车牌专项 `.ms` 模型（如 CRNN/LPRNet，FP16 约 1~2 MB，耗时 2~5ms）高精度识别车牌；`CoreVisionKit` 仅在新车首次稳定出现时低频调用，负责提取 `brandModel` 字样。

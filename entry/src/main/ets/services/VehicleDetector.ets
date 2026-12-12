@@ -3,19 +3,20 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { image } from '@kit.ImageKit';
 import { mindSporeLite } from '@kit.MindSporeLiteKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { CarPalError, CarPalErrorCode, DetectionResult } from '../models/CarPalTypes';
-import { preprocessPixelsToYoloInput, YoloInputTensorData } from '../utils/VisionGeometry';
 import {
-  analyzeYoloOutput,
-  analyzeYoloRawHeads,
-  decodeYoloOutput,
-  decodeYoloOutputBuffer,
-  decodeYoloRawHeads,
-  encodeFloat32ToFloat16,
-  RawYoloHeadTensor,
+  CarPalError,
+  CarPalErrorCode,
+  DetectionResult,
+  ModelClassSchema
+} from '../models/CarPalTypes';
+import { associatePlatesToVehicles } from '../utils/JointDetectionUtils';
+import {
+  inferSchemaFromRawHeadShapes,
+  inferSchemaFromSingleHeadShape,
   YoloDecodeOptions,
   YoloOutputDiagnostics
 } from '../utils/YoloPostProcessor';
+import { NativeDecodeResult, NativeVisionBridge } from './NativeVisionBridge';
 import { IVehicleDetector } from './ServiceContracts';
 
 const DOMAIN = 0x0001;
@@ -25,6 +26,11 @@ const DEFAULT_INPUT_SIZE = 640;
 interface PredictRunResult {
   detections: DetectionResult[];
   diagnostics: YoloOutputDiagnostics;
+  usedNativeDecode: boolean;
+}
+
+interface ModelMetaHint {
+  modelSchema?: string;
 }
 
 /**
@@ -39,7 +45,11 @@ export class VehicleDetector implements IVehicleDetector {
   private inputHeight: number = DEFAULT_INPUT_SIZE;
   private isNhwc: boolean = false;
   private inputExpectsFp16: boolean = false;
-  private isJointModel: boolean = false;
+  private modelSchema: ModelClassSchema = ModelClassSchema.COCO_80;
+  private schemaFromMeta: boolean = false;
+  private reusableInputBuffer: ArrayBuffer | undefined = undefined;
+  private lastInputBufferBytes: number = 0;
+  private lastNativeUsed: boolean = false;
   private backendLabel: string = '未加载';
   private loadedModelPath: string = '';
   private usingNnrt: boolean = false;
@@ -49,7 +59,7 @@ export class VehicleDetector implements IVehicleDetector {
 
   constructor(context: common.Context, isJointModel: boolean = false) {
     this.context = context;
-    this.isJointModel = isJointModel;
+    this.modelSchema = isJointModel ? ModelClassSchema.JOINT_2 : ModelClassSchema.COCO_80;
   }
 
   isReady(): boolean {
@@ -58,6 +68,22 @@ export class VehicleDetector implements IVehicleDetector {
 
   isUsingNnrt(): boolean {
     return this.usingNnrt;
+  }
+
+  getModelSchema(): ModelClassSchema {
+    return this.modelSchema;
+  }
+
+  isJointModelActive(): boolean {
+    return (
+      this.modelSchema === ModelClassSchema.JOINT_2 ||
+      this.modelSchema === ModelClassSchema.JOINT_5 ||
+      this.modelSchema === ModelClassSchema.PLATE_1
+    );
+  }
+
+  isNativeAccelActive(): boolean {
+    return this.lastNativeUsed || NativeVisionBridge.isNativeAvailable();
   }
 
   getBackendLabel(): string {
@@ -72,6 +98,8 @@ export class VehicleDetector implements IVehicleDetector {
     await this.release();
     this.loadedModelPath = modelRawfilePath;
     this.nnrtFallbackReason = '';
+    this.schemaFromMeta = false;
+    await this.tryLoadSchemaFromMeta(modelRawfilePath);
 
     const modelBuffer = await this.loadModelBufferFromRawfile(modelRawfilePath);
     let loadedModel: mindSporeLite.Model | undefined = undefined;
@@ -180,21 +208,23 @@ export class VehicleDetector implements IVehicleDetector {
       return [];
     }
 
-    const prepared = preprocessPixelsToYoloInput(
+    const prepared = NativeVisionBridge.preprocessBgraToYoloInput(
       pixels,
       srcWidth,
       srcHeight,
       this.inputWidth,
       this.inputHeight,
       true,
-      this.isNhwc
+      this.isNhwc,
+      this.inputExpectsFp16,
+      this.ensureReusableInputBuffer()
     );
 
     let runResult: PredictRunResult | undefined = undefined;
     let firstErrorReason = '';
 
     try {
-      runResult = await this.runModelPredict(prepared);
+      runResult = await this.runModelPredict(prepared.buffer, srcWidth, srcHeight);
     } catch (error) {
       const err = error as BusinessError;
       firstErrorReason = `${err.code}:${err.message}`;
@@ -216,30 +246,35 @@ export class VehicleDetector implements IVehicleDetector {
         reason
       );
       await this.fallbackToCpuOnRuntimeError(reason);
-      const cpuPrepared = preprocessPixelsToYoloInput(
+      const cpuPrepared = NativeVisionBridge.preprocessBgraToYoloInput(
         pixels,
         srcWidth,
         srcHeight,
         this.inputWidth,
         this.inputHeight,
         true,
-        this.isNhwc
+        this.isNhwc,
+        this.inputExpectsFp16,
+        this.ensureReusableInputBuffer()
       );
-      runResult = await this.runModelPredict(cpuPrepared);
+      runResult = await this.runModelPredict(cpuPrepared.buffer, srcWidth, srcHeight);
     }
 
     if (!runResult) {
       return [];
     }
 
+    this.lastNativeUsed = prepared.usedNative && runResult.usedNative;
     const diag = runResult.diagnostics;
     const maxScorePct = Math.round(diag.maxVehicleScore * 100);
     const suffix = diag.isDegenerate ? ` (${diag.reason})` : '';
     const fallbackNote = this.nnrtFallbackReason
       ? ` [回退:${this.nnrtFallbackReason}]`
       : '';
+    const accelTag = this.lastNativeUsed ? '+NDK' : '';
+    const schemaTag = this.isJointModelActive() ? '|联合' : '';
     this.lastDiagnosticSummary =
-      `[${this.backendLabel}] 帧${srcWidth}x${srcHeight}(fmt=${pixelFormat}) ` +
+      `[${this.backendLabel}${accelTag}${schemaTag}] 帧${srcWidth}x${srcHeight}(fmt=${pixelFormat}) ` +
       `检出${runResult.detections.length}车 最高${maxScorePct}%${suffix}${fallbackNote}`;
 
     return runResult.detections;
@@ -249,9 +284,26 @@ export class VehicleDetector implements IVehicleDetector {
     this.model = undefined;
     this.usingNnrt = false;
     this.backendLabel = '未加载';
+    this.reusableInputBuffer = undefined;
+    this.lastInputBufferBytes = 0;
+    this.lastNativeUsed = false;
   }
 
-  private async runModelPredict(prepared: YoloInputTensorData): Promise<PredictRunResult> {
+  private ensureReusableInputBuffer(): ArrayBuffer {
+    const elemBytes = this.inputExpectsFp16 ? 2 : 4;
+    const neededBytes = this.inputWidth * this.inputHeight * 3 * elemBytes;
+    if (!this.reusableInputBuffer || this.lastInputBufferBytes !== neededBytes) {
+      this.reusableInputBuffer = new ArrayBuffer(neededBytes);
+      this.lastInputBufferBytes = neededBytes;
+    }
+    return this.reusableInputBuffer;
+  }
+
+  private async runModelPredict(
+    inputBuffer: ArrayBuffer,
+    srcWidth: number,
+    srcHeight: number
+  ): Promise<PredictRunResult> {
     if (!this.model) {
       throw new CarPalError(
         CarPalErrorCode.ERR_MODEL_LOAD_FAILED,
@@ -269,16 +321,12 @@ export class VehicleDetector implements IVehicleDetector {
           maxAnyScore: 0,
           maxVehicleScore: 0,
           reason: '模型输入张量为空'
-        }
+        },
+        usedNativeDecode: false
       };
     }
 
-    if (this.inputExpectsFp16) {
-      const fp16Input = encodeFloat32ToFloat16(prepared.data);
-      inputs[0].setData(fp16Input.buffer);
-    } else {
-      inputs[0].setData(prepared.data.buffer);
-    }
+    inputs[0].setData(inputBuffer);
     const outputs = await this.model.predict(inputs);
     if (!outputs || outputs.length === 0) {
       return {
@@ -289,55 +337,119 @@ export class VehicleDetector implements IVehicleDetector {
           maxAnyScore: 0,
           maxVehicleScore: 0,
           reason: '模型输出张量为空'
-        }
+        },
+        usedNativeDecode: false
       };
     }
 
-    const decodeOptions: YoloDecodeOptions = {
-      confThreshold: 0.28,
-      iouThreshold: 0.45,
-      minVehicleWidthPx: 48,
-      minPlateHeightPx: 16,
-      maxDetections: 20,
-      isJointModel: this.isJointModel
-    };
-
     if (outputs.length >= 6) {
-      const rawHeads: RawYoloHeadTensor[] = [];
+      const headBuffers: ArrayBuffer[] = [];
+      const headShapes: number[][] = [];
       for (let i = 0; i < outputs.length; i++) {
-        const outTensor = outputs[i];
-        const shape = outTensor.shape;
-        const floatBuf = decodeYoloOutputBuffer(outTensor.getData(), shape);
-        rawHeads.push({
-          data: floatBuf,
-          shape: shape
-        });
+        headBuffers.push(outputs[i].getData());
+        headShapes.push(outputs[i].shape);
       }
-      const rawDiag = analyzeYoloRawHeads(rawHeads, this.isJointModel);
-      const rawDetections = decodeYoloRawHeads(rawHeads, prepared.transform, decodeOptions);
-      if (rawDiag.isDegenerate) {
-        rawDiag.reason = `${rawDiag.reason}(${this.formatInputSpec()},o=${outputs.length})`;
+      if (!this.schemaFromMeta) {
+        this.modelSchema = inferSchemaFromRawHeadShapes(headShapes);
       }
+      const decodeOptions: YoloDecodeOptions = {
+        confThreshold: 0.28,
+        iouThreshold: 0.45,
+        minVehicleWidthPx: 48,
+        minPlateHeightPx: 14,
+        maxDetections: 20,
+        modelSchema: this.modelSchema
+      };
+      const decoded: NativeDecodeResult = NativeVisionBridge.decodeRawHeadsWithDiagnostics(
+        headBuffers,
+        headShapes,
+        srcWidth,
+        srcHeight,
+        this.inputWidth,
+        this.inputHeight,
+        this.modelSchema,
+        decodeOptions
+      );
+      if (decoded.diagnostics.isDegenerate) {
+        decoded.diagnostics.reason = `${decoded.diagnostics.reason}(${this.formatInputSpec()},o=${outputs.length})`;
+      }
+      const finalDetections = this.isJointModelActive()
+        ? associatePlatesToVehicles(decoded.detections)
+        : decoded.detections;
       return {
-        detections: rawDetections,
-        diagnostics: rawDiag
+        detections: finalDetections,
+        diagnostics: decoded.diagnostics,
+        usedNativeDecode: decoded.usedNative
       };
     }
 
     const rawOutputBuffer = outputs[0].getData();
     const outputShape = outputs[0].shape;
-    const outputFloat = decodeYoloOutputBuffer(rawOutputBuffer, outputShape);
-    const diagnostics = analyzeYoloOutput(outputFloat, outputShape, this.isJointModel);
-    if (diagnostics.isDegenerate) {
-      diagnostics.reason = `${diagnostics.reason}(${this.formatInputSpec()},o=${outputs.length})`;
+    if (!this.schemaFromMeta) {
+      this.modelSchema = inferSchemaFromSingleHeadShape(outputShape);
     }
-
-    const detections = decodeYoloOutput(outputFloat, outputShape, prepared.transform, decodeOptions);
+    const decodeOptions: YoloDecodeOptions = {
+      confThreshold: 0.28,
+      iouThreshold: 0.45,
+      minVehicleWidthPx: 48,
+      minPlateHeightPx: 14,
+      maxDetections: 20,
+      modelSchema: this.modelSchema
+    };
+    const decoded: NativeDecodeResult = NativeVisionBridge.decodeSingleHeadWithDiagnostics(
+      rawOutputBuffer,
+      outputShape,
+      srcWidth,
+      srcHeight,
+      this.inputWidth,
+      this.inputHeight,
+      this.modelSchema,
+      decodeOptions
+    );
+    if (decoded.diagnostics.isDegenerate) {
+      decoded.diagnostics.reason = `${decoded.diagnostics.reason}(${this.formatInputSpec()},o=${outputs.length})`;
+    }
+    const finalDetections = this.isJointModelActive()
+      ? associatePlatesToVehicles(decoded.detections)
+      : decoded.detections;
 
     return {
-      detections: detections,
-      diagnostics: diagnostics
+      detections: finalDetections,
+      diagnostics: decoded.diagnostics,
+      usedNativeDecode: decoded.usedNative
     };
+  }
+
+  private async tryLoadSchemaFromMeta(modelRawfilePath: string): Promise<void> {
+    if (!modelRawfilePath.endsWith('.ms')) {
+      return;
+    }
+    const metaPath = `${modelRawfilePath.slice(0, -3)}.meta.json`;
+    try {
+      const bytes = await this.context.resourceManager.getRawFileContent(metaPath);
+      let text = '';
+      for (let i = 0; i < bytes.length; i++) {
+        text += String.fromCharCode(bytes[i]);
+      }
+      const parsed = JSON.parse(text) as ModelMetaHint;
+      if (parsed && parsed.modelSchema) {
+        if (parsed.modelSchema === 'JOINT_2') {
+          this.modelSchema = ModelClassSchema.JOINT_2;
+          this.schemaFromMeta = true;
+        } else if (parsed.modelSchema === 'JOINT_5') {
+          this.modelSchema = ModelClassSchema.JOINT_5;
+          this.schemaFromMeta = true;
+        } else if (parsed.modelSchema === 'PLATE_1') {
+          this.modelSchema = ModelClassSchema.PLATE_1;
+          this.schemaFromMeta = true;
+        } else if (parsed.modelSchema === 'COCO_80') {
+          this.modelSchema = ModelClassSchema.COCO_80;
+          this.schemaFromMeta = true;
+        }
+      }
+    } catch (_ignore) {
+      // 无元信息文件时回退为运行期张量形状自动推断
+    }
   }
 
   private formatInputSpec(): string {

@@ -1,4 +1,5 @@
-import { DetectionResult, VehicleCategory } from '../models/CarPalTypes';
+import { DetectionResult, ModelClassSchema, VehicleCategory } from '../models/CarPalTypes';
+import { inferModelClassSchemaFromChannelCount } from './JointDetectionUtils';
 import {
   clampBoundingBox,
   computeIoU,
@@ -13,6 +14,7 @@ export interface YoloDecodeOptions {
   minPlateHeightPx?: number;
   maxDetections?: number;
   isJointModel?: boolean;
+  modelSchema?: ModelClassSchema;
   isChannelFirst?: boolean;
 }
 
@@ -139,12 +141,25 @@ export function decodeYoloOutputBuffer(buffer: ArrayBuffer, outputShape: number[
 }
 
 /**
+ * 将 `ModelClassSchema | boolean` 统一规范化为 `ModelClassSchema`。
+ */
+export function resolveModelSchema(schemaOrJoint?: ModelClassSchema | boolean): ModelClassSchema {
+  if (typeof schemaOrJoint === 'string') {
+    return schemaOrJoint;
+  }
+  if (schemaOrJoint === true) {
+    return ModelClassSchema.JOINT_2;
+  }
+  return ModelClassSchema.COCO_80;
+}
+
+/**
  * 检查 YOLO 输出张量是否退化（全零、NaN/Inf 或越界垃圾数值），辅助运行时 NNRt→CPU 回退判断。
  */
 export function analyzeYoloOutput(
   outputData: Float32Array,
   outputShape: number[],
-  isJointModel: boolean = false
+  schemaOrJoint: ModelClassSchema | boolean = false
 ): YoloOutputDiagnostics {
   const dims = extractMatrixDimensions(outputShape);
   if (dims === null) {
@@ -157,9 +172,10 @@ export function analyzeYoloOutput(
     };
   }
 
+  const schema = resolveModelSchema(schemaOrJoint);
   const dim1 = dims[0];
   const dim2 = dims[1];
-  const isChannelFirst = inferIsChannelFirst(dim1, dim2, isJointModel);
+  const isChannelFirst = inferIsChannelFirst(dim1, dim2, schema);
   const numChannels = isChannelFirst ? dim1 : dim2;
   const numAnchors = isChannelFirst ? dim2 : dim1;
   if (numChannels <= 4 || numAnchors <= 0 || outputData.length < numChannels * numAnchors) {
@@ -173,7 +189,7 @@ export function analyzeYoloOutput(
   }
 
   const numClasses = numChannels - 4;
-  const targetClasses = getTargetClassIds(isJointModel);
+  const targetClasses = getTargetClassIds(schema);
   const sampleStride = Math.max(1, Math.floor(numAnchors / 128));
   let maxAnyScore = 0;
   let maxVehicleScore = 0;
@@ -290,14 +306,20 @@ export function analyzeYoloOutput(
 
 /**
  * 将模型类别 ID 映射为 CarPal 车辆/车牌领域枚举。
- * - 通用 COCO 模型（isJointModel=false）：仅保留 car(2), motorcycle(3), bus(5), truck(7)
- * - 双类联合模型（isJointModel=true）：vehicle(0) -> CAR, license_plate(1) -> LICENSE_PLATE
+ * - `COCO_80`：car(2), motorcycle(3), bus(5), truck(7)
+ * - `JOINT_2`：vehicle(0)->CAR, license_plate(1)->LICENSE_PLATE
+ * - `JOINT_5`：car(0), motorcycle(1), bus(2), truck(3), license_plate(4)
+ * - `PLATE_1`：license_plate(0)
  */
 export function mapClassIdToVehicleCategory(
   classId: number,
-  isJointModel: boolean = false
+  schemaOrJoint: ModelClassSchema | boolean = false
 ): VehicleCategory | null {
-  if (isJointModel) {
+  const schema = resolveModelSchema(schemaOrJoint);
+  if (schema === ModelClassSchema.PLATE_1) {
+    return classId === 0 ? VehicleCategory.LICENSE_PLATE : null;
+  }
+  if (schema === ModelClassSchema.JOINT_2) {
     if (classId === 0) {
       return VehicleCategory.CAR;
     }
@@ -305,6 +327,22 @@ export function mapClassIdToVehicleCategory(
       return VehicleCategory.LICENSE_PLATE;
     }
     return null;
+  }
+  if (schema === ModelClassSchema.JOINT_5) {
+    switch (classId) {
+      case 0:
+        return VehicleCategory.CAR;
+      case 1:
+        return VehicleCategory.MOTORCYCLE;
+      case 2:
+        return VehicleCategory.BUS;
+      case 3:
+        return VehicleCategory.TRUCK;
+      case 4:
+        return VehicleCategory.LICENSE_PLATE;
+      default:
+        return null;
+    }
   }
 
   switch (classId) {
@@ -378,7 +416,7 @@ export function decodeYoloOutput(
   const minVehicleWidthPx = options?.minVehicleWidthPx ?? 100;
   const minPlateHeightPx = options?.minPlateHeightPx ?? 16;
   const maxDetections = options?.maxDetections ?? 20;
-  const isJointModel = options?.isJointModel ?? false;
+  const schema = options?.modelSchema ?? resolveModelSchema(options?.isJointModel);
 
   const dims = extractMatrixDimensions(outputShape);
   if (dims === null) {
@@ -387,7 +425,7 @@ export function decodeYoloOutput(
 
   const dim1 = dims[0];
   const dim2 = dims[1];
-  const isChannelFirst = options?.isChannelFirst ?? inferIsChannelFirst(dim1, dim2, isJointModel);
+  const isChannelFirst = options?.isChannelFirst ?? inferIsChannelFirst(dim1, dim2, schema);
   const numChannels = isChannelFirst ? dim1 : dim2;
   const numAnchors = isChannelFirst ? dim2 : dim1;
   if (numChannels <= 4 || numAnchors <= 0 || outputData.length < numChannels * numAnchors) {
@@ -395,7 +433,7 @@ export function decodeYoloOutput(
   }
 
   const numClasses = numChannels - 4;
-  const targetClasses = getTargetClassIds(isJointModel);
+  const targetClasses = getTargetClassIds(schema);
   const rawCandidates: DetectionResult[] = [];
   const ch1Offset = numAnchors;
   const ch2Offset = numAnchors * 2;
@@ -426,7 +464,7 @@ export function decodeYoloOutput(
       continue;
     }
 
-    const category = mapClassIdToVehicleCategory(bestClass, isJointModel);
+    const category = mapClassIdToVehicleCategory(bestClass, schema);
     if (category === null) {
       continue;
     }
@@ -499,8 +537,15 @@ export function decodeYoloOutput(
   return limitedResults;
 }
 
-function inferIsChannelFirst(dim1: number, dim2: number, isJointModel: boolean): boolean {
-  const expectedChannels = isJointModel ? 6 : 84;
+function inferIsChannelFirst(dim1: number, dim2: number, schema: ModelClassSchema): boolean {
+  let expectedChannels = 84;
+  if (schema === ModelClassSchema.JOINT_2) {
+    expectedChannels = 6;
+  } else if (schema === ModelClassSchema.JOINT_5) {
+    expectedChannels = 9;
+  } else if (schema === ModelClassSchema.PLATE_1) {
+    expectedChannels = 5;
+  }
   if (dim1 === expectedChannels && dim2 !== expectedChannels) {
     return true;
   }
@@ -523,8 +568,17 @@ function extractMatrixDimensions(outputShape: number[]): number[] | null {
   return null;
 }
 
-function getTargetClassIds(isJointModel: boolean): number[] {
-  return isJointModel ? [0, 1] : [2, 3, 5, 7];
+function getTargetClassIds(schema: ModelClassSchema): number[] {
+  if (schema === ModelClassSchema.PLATE_1) {
+    return [0];
+  }
+  if (schema === ModelClassSchema.JOINT_2) {
+    return [0, 1];
+  }
+  if (schema === ModelClassSchema.JOINT_5) {
+    return [0, 1, 2, 3, 4];
+  }
+  return [2, 3, 5, 7];
 }
 
 function sigmoid(x: number): number {
@@ -549,12 +603,25 @@ function parseRawHeadLayout(head: RawYoloHeadTensor): ParsedRawHeadLayout | null
     return null;
   }
 
-  // NHWC: [1, H, W, C]（一般 H, W <= 128 且通道 C=64 或 C=80/C=2）
-  // NCHW: [1, C, H, W]
+  // 优先依据空间网格对称性判断：
+  // NHWC 为 [1, H, W, C]（通常 H === W 且与 C 不同）；
+  // NCHW 为 [1, C, H, W]（通常 H === W 且与 C 不同）。
   let isNhwc = false;
-  if ((d3 === 64 || d3 === 80 || d3 === 2) && d1 !== 64 && d1 !== 80) {
+  if (d1 === d2 && d2 !== d3) {
     isNhwc = true;
-  } else if ((d1 === 64 || d1 === 80 || d1 === 2) && d3 !== 64 && d3 !== 80) {
+  } else if (d2 === d3 && d1 !== d2) {
+    isNhwc = false;
+  } else if (
+    (d3 === 64 || d3 === 80 || d3 === 5 || d3 === 2 || d3 === 1) &&
+    d1 !== 64 &&
+    d1 !== 80
+  ) {
+    isNhwc = true;
+  } else if (
+    (d1 === 64 || d1 === 80 || d1 === 5 || d1 === 2 || d1 === 1) &&
+    d3 !== 64 &&
+    d3 !== 80
+  ) {
     isNhwc = false;
   } else {
     isNhwc = d3 > d1;
@@ -578,9 +645,22 @@ function parseRawHeadLayout(head: RawYoloHeadTensor): ParsedRawHeadLayout | null
   };
 }
 
+function getExpectedClassChannelCount(schema: ModelClassSchema): number {
+  if (schema === ModelClassSchema.PLATE_1) {
+    return 1;
+  }
+  if (schema === ModelClassSchema.JOINT_2) {
+    return 2;
+  }
+  if (schema === ModelClassSchema.JOINT_5) {
+    return 5;
+  }
+  return 80;
+}
+
 function pairRawHeadScales(
   heads: RawYoloHeadTensor[],
-  isJointModel: boolean
+  schema: ModelClassSchema
 ): PairedRawHeadScale[] | null {
   if (!heads || heads.length < 6) {
     return null;
@@ -588,7 +668,7 @@ function pairRawHeadScales(
 
   const regs: ParsedRawHeadLayout[] = [];
   const clss: ParsedRawHeadLayout[] = [];
-  const expectedClsChannels = isJointModel ? 2 : 80;
+  const expectedClsChannels = getExpectedClassChannelCount(schema);
 
   for (let i = 0; i < heads.length; i++) {
     const parsed = parseRawHeadLayout(heads[i]);
@@ -597,7 +677,7 @@ function pairRawHeadScales(
     }
     if (parsed.channels === 64) {
       regs.push(parsed);
-    } else if (parsed.channels === expectedClsChannels || parsed.channels >= 2) {
+    } else if (parsed.channels === expectedClsChannels || parsed.channels >= 1) {
       clss.push(parsed);
     }
   }
@@ -675,13 +755,68 @@ function computeDflDistance(
 }
 
 /**
+ * 从 6 头 Raw-Head 输出形状自动推断模型的类别 Schema。
+ */
+export function inferSchemaFromRawHeadShapes(shapes: number[][]): ModelClassSchema {
+  for (let i = 0; i < shapes.length; i++) {
+    const s = shapes[i];
+    if (!s || s.length !== 4 || s[0] !== 1) {
+      continue;
+    }
+    const d1 = s[1];
+    const d2 = s[2];
+    const d3 = s[3];
+    let channels = -1;
+    if (d1 === d2 && d2 !== d3) {
+      channels = d3;
+    } else if (d2 === d3 && d1 !== d2) {
+      channels = d1;
+    } else {
+      channels = d1 === 64 ? d1 : d3;
+    }
+    if (channels > 0 && channels !== 64) {
+      return inferModelClassSchemaFromChannelCount(channels);
+    }
+  }
+  return ModelClassSchema.COCO_80;
+}
+
+/**
+ * 从 6 头 Raw-Head 张量数组推断模型类别 Schema。
+ */
+export function inferSchemaFromRawHeads(heads: RawYoloHeadTensor[]): ModelClassSchema {
+  const shapes: number[][] = [];
+  for (let i = 0; i < heads.length; i++) {
+    shapes.push(heads[i].shape);
+  }
+  return inferSchemaFromRawHeadShapes(shapes);
+}
+
+/**
+ * 从单头 YOLO 输出形状自动推断模型类别 Schema（如 [1, 6, 8400] -> JOINT_2）。
+ */
+export function inferSchemaFromSingleHeadShape(outputShape: number[]): ModelClassSchema {
+  const dims = extractMatrixDimensions(outputShape);
+  if (dims === null) {
+    return ModelClassSchema.COCO_80;
+  }
+  const minDim = Math.min(dims[0], dims[1]);
+  const numClasses = minDim - 4;
+  if (numClasses <= 0) {
+    return ModelClassSchema.COCO_80;
+  }
+  return inferModelClassSchemaFromChannelCount(numClasses);
+}
+
+/**
  * 检查 6 输出纯 CNN Raw-Head 张量健康度（原始 logit 未过 Sigmoid，通过最大绝对值判断是否全零退化）。
  */
 export function analyzeYoloRawHeads(
   heads: RawYoloHeadTensor[],
-  isJointModel: boolean = false
+  schemaOrJoint: ModelClassSchema | boolean = false
 ): YoloOutputDiagnostics {
-  const scales = pairRawHeadScales(heads, isJointModel);
+  const schema = resolveModelSchema(schemaOrJoint);
+  const scales = pairRawHeadScales(heads, schema);
   if (!scales) {
     return {
       valid: false,
@@ -692,7 +827,7 @@ export function analyzeYoloRawHeads(
     };
   }
 
-  const targetClasses = getTargetClassIds(isJointModel);
+  const targetClasses = getTargetClassIds(schema);
   let maxAbsVal = 0;
   let maxVehicleProb = 0;
   let maxAnyProb = 0;
@@ -789,16 +924,16 @@ export function decodeYoloRawHeads(
   const minVehicleWidthPx = options?.minVehicleWidthPx ?? 48;
   const minPlateHeightPx = options?.minPlateHeightPx ?? 16;
   const maxDetections = options?.maxDetections ?? 20;
-  const isJointModel = options?.isJointModel ?? false;
+  const schema = options?.modelSchema ?? resolveModelSchema(options?.isJointModel);
 
-  const scales = pairRawHeadScales(heads, isJointModel);
+  const scales = pairRawHeadScales(heads, schema);
   if (!scales) {
     return [];
   }
 
   const safeConf = Math.min(0.999, Math.max(0.001, confThreshold));
   const logitThreshold = Math.log(safeConf / (1.0 - safeConf));
-  const targetClasses = getTargetClassIds(isJointModel);
+  const targetClasses = getTargetClassIds(schema);
   const rawCandidates: DetectionResult[] = [];
 
   for (let s = 0; s < scales.length; s++) {
@@ -834,7 +969,7 @@ export function decodeYoloRawHeads(
           continue;
         }
 
-        const category = mapClassIdToVehicleCategory(bestClass, isJointModel);
+        const category = mapClassIdToVehicleCategory(bestClass, schema);
         if (category === null) {
           continue;
         }

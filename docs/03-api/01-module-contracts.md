@@ -28,11 +28,24 @@
 
 ### 1.2 `IVehicleDetector`（目标检测推理）
 - `init(modelRawfilePath: string): Promise<void>`
-  - 加载 `.ms` 模型并配置 `['nnrt', 'cpu']` 推理上下文。
+  - 加载 `.ms` 模型并配置 `['nnrt', 'cpu']` 推理上下文，自动识别 `ModelClassSchema`（`COCO_80` / `JOINT_2` / `JOINT_5` / `PLATE_1`）及输入排布/精度。
 - `detect(pixelMap: image.PixelMap): Promise<DetectionResult[]>`
-  - 输入原始帧，返回过滤并经 NMS 后的车辆/车牌候选框列表（不负责释放调用方传入的 `pixelMap`）。
+  - 输入原始帧，返回过滤、经 NMS 且联合模型已通过 `associatePlatesToVehicles` 挂接 `plateBox`/`plateConfidence` 的候选框列表（不负责释放调用方传入的 `pixelMap`）。
 - `release(): Promise<void>`
-  - 销毁 MindSpore Lite 上下文与模型会话。
+  - 销毁 MindSpore Lite 上下文、模型会话与复用输入缓冲。
+
+> M3-T3.2 联合检测扩展：
+> - 领域类型：`ModelClassSchema` 枚举与 `DetectionResult.plateBox`、`DetectionResult.plateConfidence`；
+> - 纯逻辑：`utils/JointDetectionUtils.ets`（`inferModelClassSchemaFromChannelCount`、`associatePlatesToVehicles`、`expandPlateBoxForOcr`、`detectPlateColorHintInBgra`）。
+>
+> M3-T3.1 C++ NDK 加速契约：
+> - 桥接层：`services/NativeVisionBridge.ets`（自动探测 `libcarpal_native.so`，不可用时无缝回退纯 ArkTS 实现）；
+> - Native 模块（`libcarpal_native.so`，扁平 TypedArray/ArrayBuffer 零对象分配接口）：
+>   - `preprocessBgraToYolo(srcPixels, srcW, srcH, inputW, inputH, isBgra, isNhwc, outputFp16, outBuffer?) -> ArrayBuffer`
+>   - `preprocessNv21ToYolo(nv21Bytes, srcW, srcH, rowStride, rotationDeg, inputW, inputH, isNhwc, outputFp16, outBuffer?) -> ArrayBuffer`
+>   - `decodeYoloRawHeads(headBuffers, headShapes, srcW, srcH, inputW, inputH, schemaCode, confThreshold, iouThreshold, minVehicleWidthPx, minPlateHeightPx, maxDetections) -> Float32Array`
+>   - `decodeYoloSingleHead(outputBuffer, shape, srcW, srcH, inputW, inputH, schemaCode, confThreshold, iouThreshold, minVehicleWidthPx, minPlateHeightPx, maxDetections) -> Float32Array`
+>   - `extractCompactOcrRgba(bgraPixels, frameW, frameH, left, top, right, bottom, maxRawSide, padPx, targetMinW, targetMinH, maxOutSide, enhanceContrast, outMeta) -> Uint8Array | null`
 
 ### 1.3 `IOcrEngine`（文本识别与字段解析）
 - `recognizeCrop(cropPixelMap: image.PixelMap): Promise<string[]>`
