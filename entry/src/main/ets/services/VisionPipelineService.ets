@@ -10,7 +10,7 @@ import {
   VideoPlaybackMode,
   VideoSourceType
 } from '../models/CarPalTypes';
-import { CarPalRepository } from '../data/CarPalRepository';
+import { CarPalRepository, VehicleHistory } from '../data/CarPalRepository';
 import { CompanionTracker } from '../utils/CompanionTracker';
 import { VehicleTracker } from '../utils/VehicleTracker';
 import { selectTopKCandidates } from '../utils/VisionGeometry';
@@ -423,6 +423,23 @@ export class VisionPipelineService {
         this.persistEncounter(observation.record, det.category);
       }
     }
+  }
+
+  /** 查询车辆历史档案与同行明细（先等待在途落库完成，保证读到最新数据） */
+  async getVehicleHistory(plateNo: string): Promise<VehicleHistory> {
+    await this.persistChain;
+    if (!this.repository.isReady()) {
+      await this.repository.init(this.context);
+    }
+    return this.repository.getVehicleHistory(plateNo);
+  }
+
+  async updateVehicleNote(plateNo: string, isFavorite: boolean, note: string): Promise<void> {
+    await this.persistChain;
+    if (!this.repository.isReady()) {
+      await this.repository.init(this.context);
+    }
+    await this.repository.updateVehicleNote(plateNo, isFavorite, note);
   }
 
   /** 串行异步落库（离线 RDB），失败仅记日志，不阻塞识别主流程 */

@@ -3,6 +3,7 @@ import { image } from '@kit.ImageKit';
 import {
   DetectionResult,
   EncounterRecord,
+  VehicleProfile,
   PlateType,
   ThermalPolicyState,
   VideoPlaybackMode,
@@ -39,6 +40,12 @@ struct Index {
   @State private videoCurrentMs: number = 0;
   @State private videoDurationMs: number = 0;
   @State private encounters: EncounterRecord[] = [];
+  @State private showDetailSheet: boolean = false;
+  @State private detailPlate: string = '';
+  @State private detailProfile: VehicleProfile | null = null;
+  @State private detailEncounters: EncounterRecord[] = [];
+  @State private detailFavorite: boolean = false;
+  @State private detailNote: string = '';
   @State private videoPreviewPixelMap: image.PixelMap | undefined = undefined;
 
   private xComponentController: XComponentController = new XComponentController();
@@ -114,6 +121,92 @@ struct Index {
     this.statusBanner = result.statusMessage;
     this.currentRoad = result.sourceType === 'VIDEO_FILE' ? '录像回放分析' : '后置相机实时识别';
     this.redrawDetectionOverlay();
+  }
+
+  private async openVehicleDetail(plateNo: string): Promise<void> {
+    if (!this.pipeline) {
+      return;
+    }
+    try {
+      const history = await this.pipeline.getVehicleHistory(plateNo);
+      this.detailPlate = plateNo;
+      this.detailProfile = history.profile;
+      this.detailEncounters = history.encounters;
+      this.detailFavorite = history.profile ? history.profile.isFavorite : false;
+      this.detailNote = history.profile ? history.profile.note : '';
+      this.showDetailSheet = true;
+    } catch (err) {
+      this.statusBanner = `读取历史记录失败: ${(err as Error).message}`;
+    }
+  }
+
+  private async saveVehicleDetail(): Promise<void> {
+    if (!this.pipeline) {
+      return;
+    }
+    try {
+      await this.pipeline.updateVehicleNote(this.detailPlate, this.detailFavorite, this.detailNote);
+    } catch (err) {
+      this.statusBanner = `保存备注失败: ${(err as Error).message}`;
+    }
+  }
+
+  private formatTime(ts: number): string {
+    const d = new Date(ts);
+    const pad = (n: number): string => (n < 10 ? `0${n}` : `${n}`);
+    return `${d.getMonth() + 1}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  @Builder
+  private vehicleDetailSheet() {
+    Column({ space: 10 }) {
+      Row() {
+        Text(this.detailPlate)
+          .fontSize(22)
+          .fontWeight(FontWeight.Bold)
+        Blank()
+        Text('星标')
+          .fontSize(13)
+        Toggle({ type: ToggleType.Switch, isOn: this.detailFavorite })
+          .onChange((isOn: boolean) => {
+            this.detailFavorite = isOn;
+          })
+      }
+      .width('100%')
+
+      Text(`历史同行 ${this.detailProfile ? this.detailProfile.encounterCount : 0} 次 · ` +
+        `${this.detailProfile && this.detailProfile.brandModel.length > 0 ? this.detailProfile.brandModel : '未知车型'}`)
+        .fontSize(13)
+        .width('100%')
+
+      TextInput({ text: this.detailNote, placeholder: '备注（仅保存在本机）' })
+        .maxLength(60)
+        .onChange((value: string) => {
+          this.detailNote = value;
+        })
+      Button('保存')
+        .width('100%')
+        .onClick(() => {
+          this.saveVehicleDetail();
+        })
+
+      List({ space: 6 }) {
+        ForEach(this.detailEncounters, (e: EncounterRecord) => {
+          ListItem() {
+            Row() {
+              Text(this.formatTime(e.firstSeenAt)).fontSize(13)
+              Blank()
+              Text(`${e.roadName} · ${e.durationSec}s`).fontSize(12)
+            }
+            .width('100%')
+            .padding(8)
+          }
+        }, (e: EncounterRecord) => `${e.id}_${e.firstSeenAt}`)
+      }
+      .layoutWeight(1)
+    }
+    .padding(16)
+    .height('100%')
   }
 
   private async toggleDetectorBackend(): Promise<void> {
@@ -590,6 +683,9 @@ struct Index {
                 .padding(12)
                 .backgroundColor($r('app.color.hud_surface'))
                 .borderRadius(8)
+                .onClick(() => {
+                  this.openVehicleDetail(item.plateNo);
+                })
               }
             }, (item: EncounterRecord) =>
               `${item.tripId}_${item.plateNo}_${item.firstSeenAt}_${item.durationSec}_${item.brandModel}`
@@ -603,6 +699,14 @@ struct Index {
       .width(this.isLandscape ? '50%' : '100%')
       .height(this.isLandscape ? '100%' : '55%')
       .backgroundColor($r('app.color.hud_background'))
+      .bindSheet(this.showDetailSheet, this.vehicleDetailSheet(), {
+        height: SheetSize.MEDIUM,
+        showClose: true,
+        title: { title: '车辆历史同行' },
+        onDisappear: () => {
+          this.showDetailSheet = false;
+        }
+      })
     }
     .width('100%')
     .height('100%')
